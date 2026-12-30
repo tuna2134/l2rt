@@ -2218,10 +2218,17 @@ mod interactive {
         let mut tcp_connected = false;
         let mut ssh_authenticated = false;
         let has_nic = virtio_net::nic_count() > 0;
+        const IDLE_HALT_THRESHOLD: u32 = 2000;
+        let mut idle_spins = 0u32;
 
         loop {
+            let mut had_activity = false;
             // ---- Serial console -------------------------------------------------
-            while let Some(byte) = serial::try_read_byte() {
+            loop {
+                let Some(byte) = serial::try_read_byte() else {
+                    break;
+                };
+                had_activity = true;
                 let action = serial_shell.feed_bytes(
                     &[byte],
                     &mut control,
@@ -2256,6 +2263,9 @@ mod interactive {
             MGMT_LIVE.with(|stack| {
                 if has_nic {
                     let received = virtio_net::poll_rx_batch(0, &mut rx_frames[..]);
+                    if received > 0 {
+                        had_activity = true;
+                    }
                     for frame in rx_frames.iter().take(received) {
                         let _ = stack.push_rx_frame(frame.as_slice(), tick_amount);
                     }
@@ -2288,6 +2298,9 @@ mod interactive {
                             break;
                         }
                         let mut sent = virtio_net::send_tx_batch(0, &tx_frames[..tx_count]);
+                        if sent > 0 {
+                            had_activity = true;
+                        }
                         let mut spins = 0usize;
                         while sent < tx_count && spins < 2000 {
                             core::hint::spin_loop();
@@ -2295,6 +2308,9 @@ mod interactive {
                                 0,
                                 &tx_frames[sent..tx_count],
                             );
+                            if sent > 0 {
+                                had_activity = true;
+                            }
                             spins += 1;
                         }
                         if sent < tx_count {
@@ -2303,6 +2319,9 @@ mod interactive {
                     }
                 }
             });
+            if tcp_in_len > 0 {
+                had_activity = true;
+            }
             if ssh_pending_off == ssh_pending_len {
                 ssh_pending_len = 0;
                 ssh_pending_off = 0;
@@ -2381,6 +2400,9 @@ mod interactive {
                 if !present {
                     session_failed = true;
                 }
+            }
+            if shell_in_len > 0 {
+                had_activity = true;
             }
 
             if session_failed {
@@ -2468,7 +2490,18 @@ mod interactive {
                 ssh_shell_out.clear();
             }
 
-            core::hint::spin_loop();
+            if ssh_pending_len > 0 {
+                had_activity = true;
+            }
+
+            if had_activity {
+                idle_spins = 0;
+            } else if idle_spins < IDLE_HALT_THRESHOLD {
+                idle_spins += 1;
+                core::hint::spin_loop();
+            } else {
+                crate::idt::halt_until_interrupt();
+            }
         }
     }
 }

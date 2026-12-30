@@ -4,7 +4,7 @@
 use core::arch::{asm, global_asm};
 use core::cell::UnsafeCell;
 use core::hint::spin_loop;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 use l2rt_core::{PacketBuf, PortId, bridge, checksum, etherip, fragment, mss};
 
@@ -24,6 +24,16 @@ const LAPIC_ICR_DELIVERY_STATUS: u32 = 1 << 12;
 const LAPIC_ICR_INIT: u32 = 0x0000_4500;
 const LAPIC_ICR_STARTUP: u32 = 0x0000_4600;
 
+const LAPIC_LVT_TIMER: u32 = 0x320;
+const LAPIC_LVT_LINT1: u32 = 0x360;
+const LAPIC_LVT_ERROR: u32 = 0x370;
+const LAPIC_TIMER_INIT_COUNT: u32 = 0x380;
+const LAPIC_TIMER_DIVIDE: u32 = 0x3E0;
+const LAPIC_TIMER_PERIODIC: u32 = 1 << 17;
+const LAPIC_TIMER_DIV_16: u32 = 0x03;
+const LAPIC_TIMER_1MS_COUNT: u32 = 62_500; // ~1ms on 1GHz/16 QEMU LAPIC timer
+const LAPIC_ICR_FIXED: u32 = 0x0000_4000;
+
 const AP_TRAMPOLINE_ADDR: usize = 0x8000;
 const AP_TRAMPOLINE_VECTOR: u8 = 0x08; // Vector 0x08 -> physical 0x8000.
 const AP_STACK_SIZE: usize = 16 * 1024;
@@ -31,6 +41,8 @@ const AP_STACK_SIZE: usize = 16 * 1024;
 static LAPIC_BASE: AtomicU64 = AtomicU64::new(LAPIC_BASE_DEFAULT);
 pub static AP_ONLINE_COUNT: AtomicUsize = AtomicUsize::new(0);
 static CORE_ONLINE: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+static CORE_APIC_IDS: [AtomicU8; MAX_CPUS] = [const { AtomicU8::new(0xFF) }; MAX_CPUS];
+static WORK_PENDING: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(0) }; MAX_CPUS];
 
 #[repr(C, align(16))]
 struct ApStack([u8; AP_STACK_SIZE]);
@@ -199,7 +211,20 @@ pub fn init_lapic(lapic_base: u64) {
     write_lapic(0x330, 0x0001_0000);
     write_lapic(0x340, 0x0001_0000);
     write_lapic(0x350, 0x0001_0000);
+    write_lapic(LAPIC_LVT_LINT1, 0x0001_0000);
+    write_lapic(LAPIC_LVT_ERROR, 0x0001_0000);
     write_lapic(LAPIC_EOI, 0);
+    CORE_APIC_IDS[0].store(current_apic_id(), Ordering::Release);
+}
+
+/// Start the BSP's periodic Local APIC timer (~1ms).
+pub fn start_bsp_apic_timer() {
+    write_lapic(LAPIC_TIMER_DIVIDE, LAPIC_TIMER_DIV_16);
+    write_lapic(
+        LAPIC_LVT_TIMER,
+        LAPIC_TIMER_PERIODIC | (crate::idt::VECTOR_APIC_TIMER as u32),
+    );
+    write_lapic(LAPIC_TIMER_INIT_COUNT, LAPIC_TIMER_1MS_COUNT);
 }
 
 /// Read the current CPU's Local APIC ID.
@@ -231,6 +256,16 @@ fn send_ipi(apic_id: u8, icr_low: u32) {
     write_lapic(LAPIC_ICR_HIGH, (apic_id as u32) << 24);
     write_lapic(LAPIC_ICR_LOW, icr_low);
     lapic_wait_icr_idle();
+}
+
+fn send_wake_ipi(core_index: usize) {
+    let apic_id = CORE_APIC_IDS[core_index].load(Ordering::Acquire);
+    if apic_id != 0xFF {
+        send_ipi(
+            apic_id,
+            LAPIC_ICR_FIXED | (crate::idt::VECTOR_IPI_WAKE as u32),
+        );
+    }
 }
 
 fn trampoline_offset(symbol: *const u8) -> usize {
@@ -637,6 +672,7 @@ fn take_work(core_index: usize) -> bool {
     dst.frame.data[..len].copy_from_slice(&src.frame.data[..len]);
     queue.head = (queue.head + 1) % WORK_QUEUE_CAPACITY;
     queue.count -= 1;
+    WORK_PENDING[core_index].fetch_sub(1, Ordering::AcqRel);
     true
 }
 
@@ -718,23 +754,53 @@ pub fn dispatch_work(core_index: usize, kind: WorkKind, frame: &[u8]) -> bool {
     if core_index >= MAX_CPUS {
         return false;
     }
-    WORK_QUEUES[core_index].lock().push_slice(kind, frame)
+    let pushed = {
+        let mut queue = WORK_QUEUES[core_index].lock();
+        let ok = queue.push_slice(kind, frame);
+        if ok {
+            // Increment while still holding the queue lock so `take_work` on
+            // the target core can never observe the item and underflow
+            // `WORK_PENDING` before this increment becomes visible.
+            WORK_PENDING[core_index].fetch_add(1, Ordering::Release);
+        }
+        ok
+    };
+    if pushed && core_index != 0 && CORE_ONLINE[core_index].load(Ordering::Acquire) {
+        send_wake_ipi(core_index);
+    }
+    pushed
 }
 
 /// Standalone 64-bit C entry point for each application processor.
 pub extern "C" fn ap_main(ap_index: usize) -> ! {
+    crate::idt::load_ap_idt();
     enable_local_apic();
     let apic_id = current_apic_id();
+
+    // Mask all AP LVT entries; APs only wake via the fixed wake IPI.
+    for lvt in [0x320u32, 0x330, 0x340, 0x350, 0x360, 0x370] {
+        write_lapic(lvt, 0x0001_0000);
+    }
+    write_lapic(LAPIC_EOI, 0);
+    CORE_APIC_IDS[ap_index].store(apic_id, Ordering::Release);
 
     CORE_ONLINE[ap_index].store(true, Ordering::Release);
     AP_ONLINE_COUNT.fetch_add(1, Ordering::AcqRel);
     serial_println!("[cpu{}] AP online (APIC ID {})", ap_index, apic_id);
 
+    let mut idle_spins = 0u32;
     loop {
         if take_work(ap_index) {
+            idle_spins = 0;
             process_current(ap_index);
-        } else {
+        } else if idle_spins < 256 {
+            idle_spins += 1;
             spin_loop();
+        } else {
+            if WORK_PENDING[ap_index].load(Ordering::Acquire) == 0 {
+                crate::idt::halt_until_interrupt();
+            }
+            idle_spins = 0;
         }
     }
 }

@@ -3,6 +3,7 @@
 
 mod acpi;
 mod crypto;
+mod idt;
 mod io;
 mod pci;
 mod rng;
@@ -175,7 +176,18 @@ fn run_selftest() -> bool {
 
     // The BSP participates as core 0.
     smp::run_bsp_work(0, 4);
-    let verified = dispatch_ok && smp::verify_core_results(online_mask, 4);
+
+    let before = idt::timer_ticks();
+    idt::halt_until_interrupt();
+    let after = idt::timer_ticks();
+    let idt_ok = after > before;
+    serial_println!(
+        "[idt] APIC timer wakeup verified (ticks={}, ipi_wakes={})",
+        after,
+        idt::ipi_wakes()
+    );
+
+    let verified = dispatch_ok && smp::verify_core_results(online_mask, 4) && idt_ok;
 
     for core_index in 0..MAX_CPUS {
         if (online_mask & (1u32 << core_index)) == 0 {
@@ -328,6 +340,8 @@ pub extern "efiapi" fn efi_main(
     }
 
     smp::init_lapic(acpi.lapic_base);
+    idt::init_bsp(acpi.lapic_base);
+    smp::start_bsp_apic_timer();
     let bsp_apic_id = smp::current_apic_id();
     serial_println!("[smp] BSP APIC ID: {}", bsp_apic_id);
 
