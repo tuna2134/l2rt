@@ -8,7 +8,10 @@ use core::fmt::{self, Write};
 use crate::routing::{
     Ipv4Addr, Ipv4Cidr, Ipv6Cidr, parse_ipv4, parse_ipv4_cidr, parse_ipv6, parse_ipv6_cidr,
 };
-use crate::shell::{InterfaceState, RouterControl, RouterShell, ShellAction, ShellOutput};
+use crate::shell::{
+    InterfaceState, LineEditor, LineEvent, RouterControl, RouterShell, ShellAction, ShellOutput,
+    SHELL_LINE_CAPACITY,
+};
 use crate::types::{Ipv6Addr, PortId};
 
 /// Maximum number of configured interfaces.
@@ -21,7 +24,6 @@ pub const MAX_JUNOS_STATIC_V4: usize = 32;
 pub const MAX_JUNOS_STATIC_V6: usize = 32;
 
 const NAME_CAPACITY: usize = 32;
-const LINE_CAPACITY: usize = 256;
 const HIERARCHY_CAPACITY: usize = 128;
 const USER_CAPACITY: usize = 32;
 const MAX_TOKENS: usize = 32;
@@ -813,9 +815,7 @@ enum ShowMode {
 
 /// Interactive Junos-style operational and configuration shell.
 pub struct JunosShell {
-    line_buf: [u8; LINE_CAPACITY],
-    line_len: usize,
-    skip_lf: bool,
+    editor: LineEditor,
     /// Whether printable input is echoed to the output stream.
     pub echo: bool,
     user: [u8; USER_CAPACITY],
@@ -833,9 +833,7 @@ pub struct JunosShell {
 impl JunosShell {
     pub fn new(echo: bool) -> Self {
         let mut shell = Self {
-            line_buf: [0u8; LINE_CAPACITY],
-            line_len: 0,
-            skip_lf: false,
+            editor: LineEditor::new(),
             echo,
             user: [0u8; USER_CAPACITY],
             user_len: 0,
@@ -922,25 +920,12 @@ impl JunosShell {
         ctrl: &mut dyn RouterControl,
         out: &mut ShellOutput,
     ) -> ShellAction {
-        let mut line = [0u8; LINE_CAPACITY];
+        let mut line = [0u8; SHELL_LINE_CAPACITY];
         for &byte in input {
-            if byte == b'\n' && self.skip_lf {
-                self.skip_lf = false;
-                continue;
-            }
-            self.skip_lf = false;
-
-            match byte {
-                b'\r' | b'\n' => {
-                    if self.echo {
-                        let _ = out.write_str("\r\n");
-                    }
-                    let len = self.line_len;
-                    line[..len].copy_from_slice(&self.line_buf[..len]);
-                    self.line_len = 0;
-                    if byte == b'\r' {
-                        self.skip_lf = true;
-                    }
+            match self.editor.feed_byte(byte, self.echo, out) {
+                LineEvent::None => {}
+                LineEvent::Submit => {
+                    let len = self.editor.take_line(&mut line);
                     let line_str = core::str::from_utf8(&line[..len]).unwrap_or("");
                     let action = self.execute_line(line_str, ctrl, out);
                     if action != ShellAction::Continue {
@@ -948,31 +933,9 @@ impl JunosShell {
                     }
                     self.write_prompt(out);
                 }
-                0x03 => {
-                    self.line_len = 0;
-                    if self.echo {
-                        let _ = out.write_str("^C\r\n");
-                    }
+                LineEvent::Cancel => {
                     self.write_prompt(out);
                 }
-                0x08 | 0x7F => {
-                    if self.line_len > 0 {
-                        self.line_len -= 1;
-                        if self.echo {
-                            let _ = out.write_str("\x08 \x08");
-                        }
-                    }
-                }
-                0x20..=0x7E => {
-                    if self.line_len < LINE_CAPACITY {
-                        self.line_buf[self.line_len] = byte;
-                        self.line_len += 1;
-                        if self.echo {
-                            let _ = out.write_char(byte as char);
-                        }
-                    }
-                }
-                _ => {}
             }
         }
         ShellAction::Continue
@@ -3778,5 +3741,79 @@ mod tests {
         run(&mut shell, "edit ?", &mut ctrl, &mut out);
         assert!(out.as_str().contains("system"));
         assert!(out.as_str().contains("interfaces"));
+    }
+
+    #[test]
+    fn feed_bytes_arrows_midline_editing() {
+        let mut shell = JunosShell::new(true);
+        let mut ctrl = MockControl::new();
+        let mut out = ShellOutput::new();
+
+        // Left/Right mid-line insertion.
+        shell.feed_bytes(b"shw\x1b[Do\x1b[C status\r", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("Online cores: 4"), "output: {}", out.as_str());
+
+        // Mid-line Backspace: Home, move right 4, delete 'X' before 'w'.
+        out.clear();
+        shell.feed_bytes(
+            b"shoXw status\x01\x1b[C\x1b[C\x1b[C\x1b[C\x08\r",
+            &mut ctrl,
+            &mut out,
+        );
+        assert!(out.as_str().contains("Online cores: 4"), "output: {}", out.as_str());
+
+        // Delete (ESC [ 3 ~), Home (ESC [ H), End (ESC [ F).
+        out.clear();
+        shell.feed_bytes(b"Xshow status\x1b[H\x1b[3~\x1b[F\r", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("Online cores: 4"), "output: {}", out.as_str());
+
+        // Ctrl-A Home and Ctrl-E End.
+        out.clear();
+        shell.feed_bytes(b"how status\x01s\x05\r", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("Online cores: 4"), "output: {}", out.as_str());
+    }
+
+    #[test]
+    fn feed_bytes_history_and_ss3_arrows() {
+        let mut shell = JunosShell::new(true);
+        let mut ctrl = MockControl::new();
+        let mut out = ShellOutput::new();
+
+        shell.feed_bytes(b"show status\r", &mut ctrl, &mut out);
+        shell.feed_bytes(b"stats\r", &mut ctrl, &mut out);
+        out.clear();
+
+        // Draft "help": Up twice recalls "show status", Down recalls "stats".
+        shell.feed_bytes(b"help\x1b[A\x1b[A\x1b[B\r", &mut ctrl, &mut out);
+        assert!(
+            out.as_str().contains("No worker statistics."),
+            "output: {}",
+            out.as_str()
+        );
+
+        // Down again restores the draft text.
+        out.clear();
+        shell.feed_bytes(b"help\x1b[A\x1b[A\x1b[B\x1b[B\r", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("Commands:"), "output: {}", out.as_str());
+
+        // SS3 arrows on a fresh shell: Up twice (ESC O A), Down (ESC O B).
+        let mut ss3 = JunosShell::new(true);
+        ss3.feed_bytes(b"show status\r", &mut ctrl, &mut out);
+        ss3.feed_bytes(b"stats\r", &mut ctrl, &mut out);
+        out.clear();
+        ss3.feed_bytes(b"\x1bOA\x1bOA\x1bOB\r", &mut ctrl, &mut out);
+        assert!(
+            out.as_str().contains("No worker statistics."),
+            "output: {}",
+            out.as_str()
+        );
+
+        // SS3 Left/Right/Home/End (ESC O D/C/H/F).
+        out.clear();
+        ss3.feed_bytes(b"shw\x1bODo\x1bOC status\r", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("Online cores: 4"), "output: {}", out.as_str());
+        out.clear();
+        ss3.feed_bytes(b"how status\x1bOHs\x1bOF\r", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("Online cores: 4"), "output: {}", out.as_str());
     }
 }

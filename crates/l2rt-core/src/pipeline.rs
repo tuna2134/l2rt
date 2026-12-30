@@ -260,6 +260,7 @@ impl<const N: usize> SpscRing<N> {
     /// Push as many items as fit, publishing them with a single Release store.
     ///
     /// Returns the number of items pushed.
+    #[inline]
     pub fn push_batch(&self, items: &[PacketWork]) -> usize {
         if N == 0 || items.is_empty() {
             return 0;
@@ -341,6 +342,7 @@ impl<const N: usize> SpscRing<N> {
     /// Pop up to `out.len()` items, publishing slots with a single Release store.
     ///
     /// Returns the number of items popped.
+    #[inline]
     pub fn pop_batch(&self, out: &mut [PacketWork]) -> usize {
         if N == 0 || out.is_empty() {
             return 0;
@@ -820,6 +822,7 @@ impl WorkerContext {
         }
 
         let mut valid = [false; LAN_BATCH_CHUNK];
+        let mut used_scratch = [false; LAN_BATCH_CHUNK];
         let mut ingress_ports = [PortId(0); LAN_BATCH_CHUNK];
         let mut ticks = [0u64; LAN_BATCH_CHUNK];
         let mut egress_ports = [[PortId(0); MAX_BRIDGE_PORTS]; LAN_BATCH_CHUNK];
@@ -829,15 +832,25 @@ impl WorkerContext {
         for i in 0..batch_len {
             let work = &works[i];
             self.stats.rx_packets += 1;
-            self.lan_scratch[i].copy_from_packet(&work.packet);
-            match mss::clamp_tcp_mss_in_eth_frame(
-                self.lan_scratch[i].as_mut_slice(),
+            match mss::inspect_tcp_mss_in_eth_frame(
+                work.packet.as_slice(),
                 shared.config.max_mss,
             ) {
-                Ok(clamped) => {
-                    if clamped {
-                        self.stats.mss_clamped += 1;
-                    }
+                Ok(false) => {
+                    used_scratch[i] = false;
+                    ingress_ports[i] = work.ingress_port;
+                    ticks[i] = work.tick;
+                    valid[i] = true;
+                    any_valid = true;
+                }
+                Ok(true) => {
+                    self.lan_scratch[i].copy_from_packet(&work.packet);
+                    let _ = mss::clamp_tcp_mss_in_eth_frame(
+                        self.lan_scratch[i].as_mut_slice(),
+                        shared.config.max_mss,
+                    );
+                    self.stats.mss_clamped += 1;
+                    used_scratch[i] = true;
                     ingress_ports[i] = work.ingress_port;
                     ticks[i] = work.tick;
                     valid[i] = true;
@@ -859,7 +872,11 @@ impl WorkerContext {
                     continue;
                 }
                 let decision = {
-                    let packet = &self.lan_scratch[i];
+                    let packet = if used_scratch[i] {
+                        &self.lan_scratch[i]
+                    } else {
+                        &works[i].packet
+                    };
                     match bridge.process_frame(ingress_ports[i], packet.as_slice(), ticks[i]) {
                         Ok(decision) => decision,
                         Err(_) => {
@@ -879,7 +896,11 @@ impl WorkerContext {
             if !valid[i] {
                 continue;
             }
-            let packet = &self.lan_scratch[i];
+            let packet = if used_scratch[i] {
+                &self.lan_scratch[i]
+            } else {
+                &works[i].packet
+            };
             match Self::emit_packet_to_ports(
                 &mut self.stats,
                 &mut self.encap_scratch,

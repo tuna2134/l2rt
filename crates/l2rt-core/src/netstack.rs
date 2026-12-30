@@ -761,11 +761,39 @@ impl<'a> ManagementStack<'a> {
 
         let mut changed = matches!(poll_result, PollResult::SocketStateChanged);
 
-        // Auto re-listen on port 22 once a connection has fully closed.
-        let tcp_socket = self.sockets.get_mut::<tcp::Socket>(self.tcp_handle);
-        if !tcp_socket.is_open() {
-            let _ = tcp_socket.listen(SSH_PORT);
-            changed = true;
+        // Explicitly drive the SSH listener socket back to Listening:
+        // - CloseWait: the peer sent FIN; close our side so the socket can
+        //   finish closing instead of lingering open forever.
+        // - TimeWait: a single-socket listener must not stay blocked for
+        //   2*MSL after a server-initiated close; reset and re-listen now.
+        // - Closed: re-listen on port 22.
+        let mut close_wait_closed = false;
+        {
+            let tcp_socket = self.sockets.get_mut::<tcp::Socket>(self.tcp_handle);
+            match tcp_socket.state() {
+                tcp::State::CloseWait => {
+                    tcp_socket.close();
+                    close_wait_closed = true;
+                    changed = true;
+                }
+                tcp::State::TimeWait => {
+                    tcp_socket.abort();
+                    let _ = tcp_socket.listen(SSH_PORT);
+                    changed = true;
+                }
+                tcp::State::Closed => {
+                    let _ = tcp_socket.listen(SSH_PORT);
+                    changed = true;
+                }
+                _ => {}
+            }
+        }
+        if close_wait_closed {
+            // Queue and emit the server's FIN/ACK immediately in this poll.
+            let poll_result = self.iface.poll(now, &mut self.device, &mut self.sockets);
+            if matches!(poll_result, PollResult::SocketStateChanged) {
+                changed = true;
+            }
         }
 
         // Keep the ICMP socket's receive ring drained; ping replies are also
@@ -1251,6 +1279,13 @@ impl<'a> ManagementStack<'a> {
     pub fn ssh_close(&mut self) {
         let tcp_socket = self.sockets.get_mut::<tcp::Socket>(self.tcp_handle);
         tcp_socket.close();
+    }
+
+    /// Force-reset the SSH socket and immediately re-listen on port 22.
+    pub fn ssh_abort(&mut self) {
+        let tcp_socket = self.sockets.get_mut::<tcp::Socket>(self.tcp_handle);
+        tcp_socket.abort();
+        let _ = tcp_socket.listen(SSH_PORT);
     }
 }
 
@@ -2050,5 +2085,140 @@ mod tests {
         let _ = a.routing();
         let _ = b.neighbors();
         let _ = parse_ipv4("127.0.0.1").unwrap();
+    }
+
+    #[test]
+    fn ssh_server_accepts_reconnection_after_client_close() {
+        let mut storage_client = StackStorage::new();
+        let mut storage_server = StackStorage::new();
+        let mut client = ManagementStack::new(&mut storage_client, config_a());
+        let mut server = ManagementStack::new(&mut storage_server, config_b());
+
+        client
+            .ssh_connect_v4([10, 0, 0, 2], SSH_PORT, 40001)
+            .unwrap();
+        let mut connected = false;
+        for step in 0..300 {
+            let now = 5000 + step * 10;
+            pump(&mut client, &mut server, now, now as u64);
+            if client.ssh_is_connected() && server.ssh_is_connected() {
+                connected = true;
+                break;
+            }
+        }
+        assert!(connected, "initial handshake failed");
+
+        let msg = b"first connection";
+        assert_eq!(client.ssh_send(msg), msg.len());
+        let mut got = [0u8; 64];
+        let mut n = 0usize;
+        for step in 0..50 {
+            let now = 10000 + step * 10;
+            pump(&mut client, &mut server, now, now as u64);
+            n = server.ssh_recv(&mut got);
+            if n == msg.len() {
+                break;
+            }
+        }
+        assert_eq!(&got[..n], msg);
+        // Let the server's ACK for the data flush before closing.
+        pump_steps(&mut client, &mut server, 15000, 10);
+
+        // Client closes its side (sends FIN). Server must close its side and
+        // return to Listening on port 22.
+        client.ssh_close();
+        pump_steps(&mut client, &mut server, 20000, 50);
+        assert!(
+            !server.ssh_is_connected(),
+            "server did not return to listening after client close"
+        );
+
+        // A second client connection from a new ephemeral port must succeed.
+        client
+            .ssh_connect_v4([10, 0, 0, 2], SSH_PORT, 40002)
+            .unwrap();
+        let mut reconnected = false;
+        for step in 0..300 {
+            let now = 30000 + step * 10;
+            pump(&mut client, &mut server, now, now as u64);
+            if client.ssh_is_connected() && server.ssh_is_connected() {
+                reconnected = true;
+                break;
+            }
+        }
+        assert!(reconnected, "reconnection after client close failed");
+
+        let msg2 = b"second connection";
+        assert_eq!(client.ssh_send(msg2), msg2.len());
+        let mut got2 = [0u8; 64];
+        let mut n2 = 0usize;
+        for step in 0..50 {
+            let now = 40000 + step * 10;
+            pump(&mut client, &mut server, now, now as u64);
+            n2 = server.ssh_recv(&mut got2);
+            if n2 == msg2.len() {
+                break;
+            }
+        }
+        assert_eq!(&got2[..n2], msg2);
+    }
+
+    #[test]
+    fn ssh_server_accepts_reconnection_after_server_close() {
+        let mut storage_client = StackStorage::new();
+        let mut storage_server = StackStorage::new();
+        let mut client = ManagementStack::new(&mut storage_client, config_a());
+        let mut server = ManagementStack::new(&mut storage_server, config_b());
+
+        client
+            .ssh_connect_v4([10, 0, 0, 2], SSH_PORT, 40010)
+            .unwrap();
+        let mut connected = false;
+        for step in 0..300 {
+            let now = 5000 + step * 10;
+            pump(&mut client, &mut server, now, now as u64);
+            if client.ssh_is_connected() && server.ssh_is_connected() {
+                connected = true;
+                break;
+            }
+        }
+        assert!(connected, "initial handshake failed");
+
+        // Server initiates close. The single listener socket must not remain
+        // stuck in TimeWait for 2*MSL.
+        server.ssh_close();
+        pump_steps(&mut client, &mut server, 20000, 100);
+        assert!(
+            !server.ssh_is_connected(),
+            "server did not return to listening after server close"
+        );
+
+        client
+            .ssh_connect_v4([10, 0, 0, 2], SSH_PORT, 40011)
+            .unwrap();
+        let mut reconnected = false;
+        for step in 0..300 {
+            let now = 30000 + step * 10;
+            pump(&mut client, &mut server, now, now as u64);
+            if client.ssh_is_connected() && server.ssh_is_connected() {
+                reconnected = true;
+                break;
+            }
+        }
+        assert!(reconnected, "reconnection after server close failed");
+
+        let msg = b"after server close";
+        assert_eq!(client.ssh_send(msg), msg.len());
+        let mut got = [0u8; 64];
+        let mut n = 0usize;
+        for step in 0..50 {
+            let now = 40000 + step * 10;
+            pump(&mut client, &mut server, now, now as u64);
+            n = server.ssh_recv(&mut got);
+            if n == msg.len() {
+                break;
+            }
+        }
+        assert_eq!(&got[..n], msg);
     }
 }

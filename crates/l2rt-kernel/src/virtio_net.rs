@@ -17,9 +17,9 @@ pub const MAX_NICS: usize = 4;
 const VIRTQ_SIZE: usize = 256;
 
 /// Number of pre-populated receive buffers per NIC.
-pub const RX_SLOT_COUNT: usize = 16;
+pub const RX_SLOT_COUNT: usize = 64;
 /// Number of transmit buffers per NIC.
-pub const TX_SLOT_COUNT: usize = 8;
+pub const TX_SLOT_COUNT: usize = 64;
 const VIRTIO_NET_HDR_LEN_LEGACY: usize = 10;
 const VIRTIO_NET_HDR_LEN_MODERN: usize = 12;
 const VIRTIO_NET_FRAME_MAX: usize = 1522;

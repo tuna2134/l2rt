@@ -94,11 +94,70 @@ pub fn clamp_tcp_mss_segment(tcp_segment: &mut [u8], max_mss: u16) -> Result<boo
     Ok(false)
 }
 
+/// Inspect a TCP segment to determine whether an MSS option exceeds `max_mss`.
+///
+/// Performs the same validation as [`clamp_tcp_mss_segment`] and returns
+/// `Ok(true)` if and only if clamping the MSS option would modify the segment.
+pub fn inspect_tcp_mss_segment(tcp_segment: &[u8], max_mss: u16) -> Result<bool, RouterError> {
+    if tcp_segment.len() < TCP_MIN_HEADER_LEN {
+        return Err(RouterError::PacketTooShort);
+    }
+
+    let data_offset = ((tcp_segment[12] >> 4) as usize) * 4;
+    if data_offset < TCP_MIN_HEADER_LEN || data_offset > tcp_segment.len() {
+        return Err(RouterError::InvalidHeaderLength);
+    }
+
+    // Only SYN segments carry an MSS option worth clamping.
+    if (tcp_segment[13] & TCP_FLAG_SYN) == 0 {
+        return Ok(false);
+    }
+
+    let mut i = TCP_MIN_HEADER_LEN;
+    while i < data_offset {
+        let kind = tcp_segment[i];
+        match kind {
+            TCP_OPT_EOL => break,
+            TCP_OPT_NOP => {
+                i += 1;
+            }
+            TCP_OPT_MSS => {
+                // Need kind, length, and 2-byte MSS value.
+                if i + 2 > data_offset {
+                    return Err(RouterError::InvalidHeaderLength);
+                }
+                let opt_len = tcp_segment[i + 1] as usize;
+                if opt_len != 4 || i + opt_len > data_offset {
+                    return Err(RouterError::InvalidHeaderLength);
+                }
+                let old_mss = u16::from_be_bytes([tcp_segment[i + 2], tcp_segment[i + 3]]);
+                if old_mss > max_mss {
+                    return Ok(true);
+                }
+                i += opt_len;
+            }
+            _ => {
+                if i + 2 > data_offset {
+                    return Err(RouterError::InvalidHeaderLength);
+                }
+                let opt_len = tcp_segment[i + 1] as usize;
+                if opt_len < 2 || i + opt_len > data_offset {
+                    return Err(RouterError::InvalidHeaderLength);
+                }
+                i += opt_len;
+            }
+        }
+    }
+
+    Ok(false)
+}
+
 /// Parse an Ethernet frame (optionally with up to two 802.1Q VLAN tags) and
 /// clamp the MSS option of an embedded IPv4/IPv6 TCP SYN segment.
 ///
 /// Non-IP, non-TCP, and non-initial-fragment frames are ignored and return
 /// `Ok(false)`.
+#[inline]
 pub fn clamp_tcp_mss_in_eth_frame(
     eth_frame: &mut [u8],
     max_mss: u16,
@@ -126,6 +185,152 @@ pub fn clamp_tcp_mss_in_eth_frame(
         ETHERTYPE_IPV4 => clamp_ipv4_frame(eth_frame, offset, max_mss),
         ETHERTYPE_IPV6 => clamp_ipv6_frame(eth_frame, offset, max_mss),
         _ => Ok(false),
+    }
+}
+
+/// Parse an Ethernet frame (optionally with up to two 802.1Q VLAN tags) and
+/// report whether clamping the MSS option of an embedded IPv4/IPv6 TCP SYN
+/// segment would modify the frame.
+///
+/// Performs exactly the same validation as [`clamp_tcp_mss_in_eth_frame`]
+/// without mutating the frame. Non-IP, non-TCP, and non-initial-fragment
+/// frames are ignored and return `Ok(false)`.
+#[inline]
+pub fn inspect_tcp_mss_in_eth_frame(
+    eth_frame: &[u8],
+    max_mss: u16,
+) -> Result<bool, RouterError> {
+    if eth_frame.len() < ETH_HEADER_LEN {
+        return Err(RouterError::PacketTooShort);
+    }
+
+    let mut ether_type = u16::from_be_bytes([eth_frame[12], eth_frame[13]]);
+    let mut offset = ETH_HEADER_LEN;
+
+    // Support up to two stacked IEEE 802.1Q VLAN tags.
+    let mut vlan_tags = 0usize;
+    while ether_type == ETHERTYPE_VLAN && vlan_tags < 2 {
+        if offset + 4 > eth_frame.len() {
+            return Err(RouterError::PacketTooShort);
+        }
+        // Skip TCI (2 bytes), read inner EtherType.
+        ether_type = u16::from_be_bytes([eth_frame[offset + 2], eth_frame[offset + 3]]);
+        offset += 4;
+        vlan_tags += 1;
+    }
+
+    match ether_type {
+        ETHERTYPE_IPV4 => inspect_ipv4_frame(eth_frame, offset, max_mss),
+        ETHERTYPE_IPV6 => inspect_ipv6_frame(eth_frame, offset, max_mss),
+        _ => Ok(false),
+    }
+}
+
+fn inspect_ipv4_frame(
+    eth_frame: &[u8],
+    ip_offset: usize,
+    max_mss: u16,
+) -> Result<bool, RouterError> {
+    let ip = &eth_frame[ip_offset..];
+    if ip.len() < IPV4_MIN_HEADER_LEN {
+        return Err(RouterError::PacketTooShort);
+    }
+
+    let version = ip[0] >> 4;
+    if version != 4 {
+        return Err(RouterError::InvalidIpVersion);
+    }
+
+    let ihl = ((ip[0] & 0x0F) as usize) * 4;
+    if ihl < IPV4_MIN_HEADER_LEN || ihl > ip.len() {
+        return Err(RouterError::InvalidHeaderLength);
+    }
+
+    let total_len = u16::from_be_bytes([ip[2], ip[3]]) as usize;
+    if total_len < ihl {
+        return Err(RouterError::InvalidHeaderLength);
+    }
+    if total_len > ip.len() {
+        return Err(RouterError::PacketTooShort);
+    }
+
+    let frag_flags_offset = u16::from_be_bytes([ip[6], ip[7]]);
+    if (frag_flags_offset & 0x1FFF) != 0 {
+        // Non-initial fragment: TCP header is not present here.
+        return Ok(false);
+    }
+
+    if ip[9] != IPPROTO_TCP {
+        return Ok(false);
+    }
+
+    let tcp_start = ip_offset + ihl;
+    let tcp_end = ip_offset + total_len;
+    inspect_tcp_mss_segment(&eth_frame[tcp_start..tcp_end], max_mss)
+}
+
+fn inspect_ipv6_frame(
+    eth_frame: &[u8],
+    ip_offset: usize,
+    max_mss: u16,
+) -> Result<bool, RouterError> {
+    let ip = &eth_frame[ip_offset..];
+    if ip.len() < IPV6_FIXED_HEADER_LEN {
+        return Err(RouterError::PacketTooShort);
+    }
+
+    let version = ip[0] >> 4;
+    if version != 6 {
+        return Err(RouterError::InvalidIpVersion);
+    }
+
+    let payload_len = u16::from_be_bytes([ip[4], ip[5]]) as usize;
+    let packet_end = IPV6_FIXED_HEADER_LEN + payload_len;
+    if packet_end > ip.len() {
+        return Err(RouterError::PacketTooShort);
+    }
+
+    let mut next_header = ip[6];
+    let mut cursor = IPV6_FIXED_HEADER_LEN;
+
+    loop {
+        if next_header == IPPROTO_TCP {
+            let tcp_start = ip_offset + cursor;
+            let tcp_end = ip_offset + packet_end;
+            if tcp_start > tcp_end {
+                return Err(RouterError::InvalidHeaderLength);
+            }
+            return inspect_tcp_mss_segment(&eth_frame[tcp_start..tcp_end], max_mss);
+        }
+
+        match next_header {
+            IPV6_NEXT_HOP_BY_HOP | IPV6_NEXT_ROUTING | IPV6_NEXT_DEST_OPTS => {
+                if cursor + 2 > packet_end {
+                    return Err(RouterError::PacketTooShort);
+                }
+                let ext_next = ip[cursor];
+                let ext_len = ((ip[cursor + 1] as usize) + 1) * 8;
+                if cursor + ext_len > packet_end {
+                    return Err(RouterError::InvalidHeaderLength);
+                }
+                next_header = ext_next;
+                cursor += ext_len;
+            }
+            IPPROTO_IPV6_FRAG => {
+                if cursor + 8 > packet_end {
+                    return Err(RouterError::PacketTooShort);
+                }
+                let frag_field = u16::from_be_bytes([ip[cursor + 2], ip[cursor + 3]]);
+                let fragment_offset = frag_field >> 3;
+                if fragment_offset != 0 {
+                    // Non-initial fragment: TCP header is not present here.
+                    return Ok(false);
+                }
+                next_header = ip[cursor];
+                cursor += 8;
+            }
+            _ => return Ok(false),
+        }
     }
 }
 
@@ -655,6 +860,74 @@ mod tests {
             clamp_tcp_mss_in_eth_frame(&mut frame, 1400),
             Err(RouterError::PacketTooShort)
         );
+    }
+
+    #[test]
+    fn inspect_matches_clamp_results() {
+        let max_mss = 1400u16;
+
+        fn check(case: &[u8], max_mss: u16) {
+            let inspected = inspect_tcp_mss_in_eth_frame(case, max_mss);
+            let mut mutable = case.to_vec();
+            let clamped = clamp_tcp_mss_in_eth_frame(&mut mutable, max_mss);
+            assert_eq!(inspected, clamped);
+            if matches!(clamped, Ok(true)) {
+                assert_ne!(mutable, case);
+            } else {
+                assert_eq!(mutable, case);
+            }
+        }
+
+        // Non-IP (ARP).
+        let mut arp = vec![0u8; ETH_HEADER_LEN + 28];
+        arp[12..14].copy_from_slice(&0x0806u16.to_be_bytes());
+        check(&arp, max_mss);
+
+        // IPv4 UDP.
+        let mut udp = ipv4_frame(&make_tcp(0x02, &mss_option(1460)));
+        udp[ETH_HEADER_LEN + 9] = 17;
+        check(&udp, max_mss);
+
+        // IPv4 TCP non-SYN.
+        let mut tcp_ack = make_tcp(0x10, &mss_option(1460));
+        seal_ipv4(&mut tcp_ack);
+        check(&ipv4_frame(&tcp_ack), max_mss);
+
+        // IPv4 TCP SYN needing clamp.
+        let mut tcp_syn = make_tcp(0x02, &mss_option(1460));
+        seal_ipv4(&mut tcp_syn);
+        check(&ipv4_frame(&tcp_syn), max_mss);
+
+        // IPv4 TCP SYN already <= max_mss.
+        let mut tcp_ok = make_tcp(0x02, &mss_option(1400));
+        seal_ipv4(&mut tcp_ok);
+        check(&ipv4_frame(&tcp_ok), max_mss);
+
+        // IPv6 TCP SYN needing clamp.
+        let mut tcp6 = make_tcp(0x02, &mss_option(1440));
+        seal_ipv6(&mut tcp6);
+        check(&ipv6_frame(IPPROTO_TCP, &tcp6), 1280);
+
+        // VLAN-tagged TCP SYN.
+        let vlan = wrap_vlan(&ipv4_frame(&tcp_syn), 100);
+        check(&vlan, max_mss);
+
+        // Malformed short / invalid-length frames.
+        check(&[0u8; ETH_HEADER_LEN - 1], max_mss);
+        let mut short_ip = ipv4_frame(&tcp_syn);
+        short_ip.truncate(ETH_HEADER_LEN + 10);
+        check(&short_ip, max_mss);
+        let mut bad_ip_len = ipv4_frame(&tcp_syn);
+        bad_ip_len[ETH_HEADER_LEN] = 0x44; // invalid IHL (< 5)
+        check(&bad_ip_len, max_mss);
+        let mut bad_tcp_off = make_tcp(0x02, &mss_option(1460));
+        bad_tcp_off[12] = 0x40;
+        check(&ipv4_frame(&bad_tcp_off), max_mss);
+        let mut bad_opt = [0u8; 4];
+        bad_opt[0] = 4;
+        bad_opt[1] = 1;
+        let bad_opt_tcp = make_tcp(0x02, &bad_opt);
+        check(&ipv4_frame(&bad_opt_tcp), max_mss);
     }
 
     #[test]

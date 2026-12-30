@@ -31,7 +31,7 @@ const LAPIC_TIMER_INIT_COUNT: u32 = 0x380;
 const LAPIC_TIMER_DIVIDE: u32 = 0x3E0;
 const LAPIC_TIMER_PERIODIC: u32 = 1 << 17;
 const LAPIC_TIMER_DIV_16: u32 = 0x03;
-const LAPIC_TIMER_1MS_COUNT: u32 = 62_500; // ~1ms on 1GHz/16 QEMU LAPIC timer
+const LAPIC_TIMER_100US_COUNT: u32 = 6_250; // ~100us on 1GHz/16 QEMU LAPIC timer
 const LAPIC_ICR_FIXED: u32 = 0x0000_4000;
 
 const AP_TRAMPOLINE_ADDR: usize = 0x8000;
@@ -217,14 +217,14 @@ pub fn init_lapic(lapic_base: u64) {
     CORE_APIC_IDS[0].store(current_apic_id(), Ordering::Release);
 }
 
-/// Start the BSP's periodic Local APIC timer (~1ms).
+/// Start the BSP's periodic Local APIC timer (~100us).
 pub fn start_bsp_apic_timer() {
     write_lapic(LAPIC_TIMER_DIVIDE, LAPIC_TIMER_DIV_16);
     write_lapic(
         LAPIC_LVT_TIMER,
         LAPIC_TIMER_PERIODIC | (crate::idt::VECTOR_APIC_TIMER as u32),
     );
-    write_lapic(LAPIC_TIMER_INIT_COUNT, LAPIC_TIMER_1MS_COUNT);
+    write_lapic(LAPIC_TIMER_INIT_COUNT, LAPIC_TIMER_100US_COUNT);
 }
 
 /// Read the current CPU's Local APIC ID.
@@ -793,7 +793,7 @@ pub extern "C" fn ap_main(ap_index: usize) -> ! {
         if take_work(ap_index) {
             idle_spins = 0;
             process_current(ap_index);
-        } else if idle_spins < 256 {
+        } else if idle_spins < 4_096 {
             idle_spins += 1;
             spin_loop();
         } else {

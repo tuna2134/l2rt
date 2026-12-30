@@ -2322,6 +2322,45 @@ mod interactive {
         0
     }
 
+    fn drain_tx_to_nic(
+        stack: &mut ManagementStack<'static>,
+        tx_frames: &mut [PacketBuf],
+        has_nic: bool,
+    ) -> bool {
+        if !has_nic {
+            return false;
+        }
+        let mut activity = false;
+        loop {
+            let mut tx_count = 0usize;
+            while tx_count < tx_frames.len()
+                && stack.pop_tx_frame_into(&mut tx_frames[tx_count])
+            {
+                tx_count += 1;
+            }
+            if tx_count == 0 {
+                break;
+            }
+            let mut sent = virtio_net::send_tx_batch(0, &tx_frames[..tx_count]);
+            if sent > 0 {
+                activity = true;
+            }
+            let mut spins = 0usize;
+            while sent < tx_count && spins < 2000 {
+                core::hint::spin_loop();
+                sent += virtio_net::send_tx_batch(0, &tx_frames[sent..tx_count]);
+                if sent > 0 {
+                    activity = true;
+                }
+                spins += 1;
+            }
+            if sent < tx_count {
+                break;
+            }
+        }
+        activity
+    }
+
     fn interactive_loop() {
         let lan_mac = detect_lan_mac().unwrap_or(MacAddr::ZERO);
         MGMT_LIVE.init(StackConfig::unconfigured(lan_mac));
@@ -2353,8 +2392,8 @@ mod interactive {
         serial::write_bytes(serial_out.as_bytes());
         serial_out.clear();
 
-        let mut rx_frames = [PacketBuf::new(); 16];
-        let mut tx_frames = [PacketBuf::new(); 8];
+        let mut rx_frames = [PacketBuf::new(); 32];
+        let mut tx_frames = [PacketBuf::new(); 32];
         let mut tcp_in = [0u8; 4096];
         let mut shell_in = [0u8; 512];
         let mut tcp_out = [0u8; 4096];
@@ -2368,7 +2407,8 @@ mod interactive {
         let has_nic = virtio_net::nic_count() > 0;
         let mut last_rs_ms = now_ms();
         let mut rs_attempts: u32 = 0;
-        const IDLE_HALT_THRESHOLD: u32 = 2000;
+        let mut last_poll_ms: i64 = i64::MIN;
+        const IDLE_HALT_THRESHOLD: u32 = 50_000;
         let mut idle_spins = 0u32;
 
         loop {
@@ -2437,8 +2477,9 @@ mod interactive {
             }
 
             MGMT_LIVE.with(|stack| {
+                let mut received = 0usize;
                 if has_nic {
-                    let received = virtio_net::poll_rx_batch(0, &mut rx_frames[..]);
+                    received = virtio_net::poll_rx_batch(0, &mut rx_frames[..]);
                     if received > 0 {
                         had_activity = true;
                     }
@@ -2446,7 +2487,14 @@ mod interactive {
                         let _ = stack.push_rx_frame(frame.as_slice(), tick_amount);
                     }
                 }
-                let _ = stack.poll(millis);
+                if received > 0
+                    || ssh_pending_off != ssh_pending_len
+                    || tcp_connected
+                    || millis != last_poll_ms
+                {
+                    let _ = stack.poll(millis);
+                    last_poll_ms = millis;
+                }
                 tcp_connected = stack.ssh_is_connected();
                 while tcp_in_len < tcp_in.len() {
                     let n = stack.ssh_recv(&mut tcp_in[tcp_in_len..]);
@@ -2460,39 +2508,11 @@ mod interactive {
                     ssh_pending_off += sent;
                     if sent > 0 {
                         let _ = stack.poll(millis);
+                        last_poll_ms = millis;
                     }
                 }
-                if has_nic {
-                    loop {
-                        let mut tx_count = 0usize;
-                        while tx_count < tx_frames.len()
-                            && stack.pop_tx_frame_into(&mut tx_frames[tx_count])
-                        {
-                            tx_count += 1;
-                        }
-                        if tx_count == 0 {
-                            break;
-                        }
-                        let mut sent = virtio_net::send_tx_batch(0, &tx_frames[..tx_count]);
-                        if sent > 0 {
-                            had_activity = true;
-                        }
-                        let mut spins = 0usize;
-                        while sent < tx_count && spins < 2000 {
-                            core::hint::spin_loop();
-                            sent += virtio_net::send_tx_batch(
-                                0,
-                                &tx_frames[sent..tx_count],
-                            );
-                            if sent > 0 {
-                                had_activity = true;
-                            }
-                            spins += 1;
-                        }
-                        if sent < tx_count {
-                            break;
-                        }
-                    }
+                if drain_tx_to_nic(stack, &mut tx_frames, has_nic) {
+                    had_activity = true;
                 }
             });
             if tcp_in_len > 0 {
@@ -2668,6 +2688,36 @@ mod interactive {
 
             if ssh_pending_len > 0 {
                 had_activity = true;
+            }
+
+            // Immediate SSH TX flush: send responses produced this iteration
+            // out to the NIC in the same loop iteration instead of waiting for
+            // the next iteration.
+            if live_session_present && !session_failed && ssh_pending_off < ssh_pending_len {
+                let flushed = MGMT_LIVE
+                    .with(|stack| {
+                        let sent =
+                            stack.ssh_send(&ssh_pending_tx[ssh_pending_off..ssh_pending_len]);
+                        ssh_pending_off += sent;
+                        if sent > 0 {
+                            let _ = stack.poll(millis);
+                            last_poll_ms = millis;
+                        }
+                        tcp_connected = stack.ssh_is_connected();
+                        drain_tx_to_nic(stack, &mut tx_frames, has_nic)
+                    })
+                    .unwrap_or(false);
+                if flushed {
+                    had_activity = true;
+                }
+                if ssh_pending_off == ssh_pending_len {
+                    ssh_pending_len = 0;
+                    ssh_pending_off = 0;
+                } else if ssh_pending_off > 0 {
+                    ssh_pending_tx.copy_within(ssh_pending_off..ssh_pending_len, 0);
+                    ssh_pending_len -= ssh_pending_off;
+                    ssh_pending_off = 0;
+                }
             }
 
             if had_activity {

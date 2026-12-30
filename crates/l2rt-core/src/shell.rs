@@ -21,7 +21,9 @@ use crate::types::{Ipv6Addr, MacAddr, PortId, RouterError};
 pub const SHELL_OUTPUT_CAPACITY: usize = 4096;
 
 /// Capacity of the interactive shell line editing buffer.
-const LINE_CAPACITY: usize = 256;
+pub const SHELL_LINE_CAPACITY: usize = 256;
+const LINE_CAPACITY: usize = SHELL_LINE_CAPACITY;
+const HISTORY_CAPACITY: usize = 16;
 const DEFAULT_PING_COUNT: u16 = 4;
 const MAX_PING_COUNT: u16 = 16;
 const DEFAULT_BENCH_PACKETS: usize = 1000;
@@ -111,6 +113,406 @@ impl fmt::Write for ShellOutput {
     }
 }
 
+/// Result of feeding one byte to the line editor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineEvent {
+    None,
+    Submit,
+    Cancel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EscState {
+    Normal,
+    Esc,
+    Csi,
+    CsiParam(u8),
+    Ss3,
+}
+
+/// Fixed-capacity line editor with cursor motion, editing, and history.
+pub struct LineEditor {
+    buf: [u8; SHELL_LINE_CAPACITY],
+    len: usize,
+    cursor: usize,
+    history: [[u8; SHELL_LINE_CAPACITY]; HISTORY_CAPACITY],
+    history_lens: [usize; HISTORY_CAPACITY],
+    history_count: usize,
+    history_pos: Option<usize>,
+    saved_buf: [u8; SHELL_LINE_CAPACITY],
+    saved_len: usize,
+    esc_state: EscState,
+    skip_lf: bool,
+}
+
+impl LineEditor {
+    /// Create an empty line editor.
+    pub const fn new() -> Self {
+        Self {
+            buf: [0u8; SHELL_LINE_CAPACITY],
+            len: 0,
+            cursor: 0,
+            history: [[0u8; SHELL_LINE_CAPACITY]; HISTORY_CAPACITY],
+            history_lens: [0usize; HISTORY_CAPACITY],
+            history_count: 0,
+            history_pos: None,
+            saved_buf: [0u8; SHELL_LINE_CAPACITY],
+            saved_len: 0,
+            esc_state: EscState::Normal,
+            skip_lf: false,
+        }
+    }
+
+    fn move_cursor_left(&self, n: usize, echo: bool, out: &mut ShellOutput) {
+        if !echo || n == 0 {
+            return;
+        }
+        if n == 1 {
+            let _ = out.write_str("\x1b[D");
+        } else {
+            let _ = write!(out, "\x1b[{}D", n);
+        }
+    }
+
+    fn move_cursor_right(&self, n: usize, echo: bool, out: &mut ShellOutput) {
+        if !echo || n == 0 {
+            return;
+        }
+        if n == 1 {
+            let _ = out.write_str("\x1b[C");
+        } else {
+            let _ = write!(out, "\x1b[{}C", n);
+        }
+    }
+
+    fn home(&mut self, echo: bool, out: &mut ShellOutput) {
+        if self.cursor > 0 {
+            let n = self.cursor;
+            self.move_cursor_left(n, echo, out);
+            self.cursor = 0;
+        }
+    }
+
+    fn end(&mut self, echo: bool, out: &mut ShellOutput) {
+        if self.cursor < self.len {
+            let n = self.len - self.cursor;
+            self.move_cursor_right(n, echo, out);
+            self.cursor = self.len;
+        }
+    }
+
+    fn move_left(&mut self, echo: bool, out: &mut ShellOutput) {
+        if self.cursor > 0 {
+            self.cursor -= 1;
+            self.move_cursor_left(1, echo, out);
+        }
+    }
+
+    fn move_right(&mut self, echo: bool, out: &mut ShellOutput) {
+        if self.cursor < self.len {
+            self.cursor += 1;
+            self.move_cursor_right(1, echo, out);
+        }
+    }
+
+    fn insert_byte(&mut self, byte: u8, echo: bool, out: &mut ShellOutput) {
+        if self.len >= SHELL_LINE_CAPACITY {
+            return;
+        }
+        if self.cursor == self.len {
+            self.buf[self.len] = byte;
+            self.len += 1;
+            self.cursor += 1;
+            if echo {
+                let _ = out.write_char(byte as char);
+            }
+        } else {
+            self.buf.copy_within(self.cursor..self.len, self.cursor + 1);
+            self.buf[self.cursor] = byte;
+            self.len += 1;
+            self.cursor += 1;
+            if echo {
+                let text = core::str::from_utf8(&self.buf[self.cursor - 1..self.len]).unwrap_or("");
+                let _ = out.write_str(text);
+                let n = self.len - self.cursor;
+                if n > 0 {
+                    let _ = write!(out, "\x1b[{}D", n);
+                }
+            }
+        }
+    }
+
+    fn backspace(&mut self, echo: bool, out: &mut ShellOutput) {
+        if self.cursor == 0 {
+            return;
+        }
+        if self.cursor == self.len {
+            self.len -= 1;
+            self.cursor -= 1;
+            if echo {
+                let _ = out.write_str("\x08 \x08");
+            }
+        } else {
+            self.buf.copy_within(self.cursor..self.len, self.cursor - 1);
+            self.len -= 1;
+            self.cursor -= 1;
+            if echo {
+                let _ = out.write_str("\x08");
+                let text = core::str::from_utf8(&self.buf[self.cursor..self.len]).unwrap_or("");
+                let _ = out.write_str(text);
+                let _ = out.write_str(" ");
+                let n = self.len - self.cursor + 1;
+                let _ = write!(out, "\x1b[{}D", n);
+            }
+        }
+    }
+
+    fn delete_at_cursor(&mut self, echo: bool, out: &mut ShellOutput) {
+        if self.cursor >= self.len {
+            return;
+        }
+        self.buf.copy_within(self.cursor + 1..self.len, self.cursor);
+        self.len -= 1;
+        if echo {
+            let text = core::str::from_utf8(&self.buf[self.cursor..self.len]).unwrap_or("");
+            let _ = out.write_str(text);
+            let _ = out.write_str(" ");
+            let n = self.len - self.cursor + 1;
+            let _ = write!(out, "\x1b[{}D", n);
+        }
+    }
+
+    fn replace_line(
+        &mut self,
+        new_buf: &[u8; SHELL_LINE_CAPACITY],
+        new_len: usize,
+        echo: bool,
+        out: &mut ShellOutput,
+    ) {
+        let old_len = self.len;
+        if echo {
+            if self.cursor > 0 {
+                let n = self.cursor;
+                self.move_cursor_left(n, echo, out);
+            }
+            let text = core::str::from_utf8(&new_buf[..new_len]).unwrap_or("");
+            let _ = out.write_str(text);
+            if old_len > new_len {
+                let _ = out.write_str("\x1b[K");
+            }
+        }
+        self.buf[..new_len].copy_from_slice(&new_buf[..new_len]);
+        self.len = new_len;
+        self.cursor = new_len;
+    }
+
+    fn history_prev(&mut self, echo: bool, out: &mut ShellOutput) {
+        if self.history_count == 0 {
+            return;
+        }
+        let new_pos = match self.history_pos {
+            None => {
+                self.saved_buf[..self.len].copy_from_slice(&self.buf[..self.len]);
+                self.saved_len = self.len;
+                self.history_count - 1
+            }
+            Some(0) => return,
+            Some(pos) => pos - 1,
+        };
+        self.history_pos = Some(new_pos);
+        let new_buf = self.history[new_pos];
+        let new_len = self.history_lens[new_pos].min(SHELL_LINE_CAPACITY);
+        self.replace_line(&new_buf, new_len, echo, out);
+    }
+
+    fn history_next(&mut self, echo: bool, out: &mut ShellOutput) {
+        let Some(pos) = self.history_pos else {
+            return;
+        };
+        if pos + 1 < self.history_count {
+            let new_pos = pos + 1;
+            self.history_pos = Some(new_pos);
+            let new_buf = self.history[new_pos];
+            let new_len = self.history_lens[new_pos].min(SHELL_LINE_CAPACITY);
+            self.replace_line(&new_buf, new_len, echo, out);
+        } else {
+            self.history_pos = None;
+            let saved_buf = self.saved_buf;
+            let saved_len = self.saved_len.min(SHELL_LINE_CAPACITY);
+            self.replace_line(&saved_buf, saved_len, echo, out);
+        }
+    }
+
+    /// Feed one raw terminal byte into the editor.
+    pub fn feed_byte(&mut self, byte: u8, echo: bool, out: &mut ShellOutput) -> LineEvent {
+        if byte == b'\n' && self.skip_lf {
+            self.skip_lf = false;
+            return LineEvent::None;
+        }
+        self.skip_lf = false;
+
+        match self.esc_state {
+            EscState::Normal => {
+                match byte {
+                    0x1B => {
+                        self.esc_state = EscState::Esc;
+                    }
+                    b'\r' | b'\n' => {
+                        if echo {
+                            let _ = out.write_str("\r\n");
+                        }
+                        if byte == b'\r' {
+                            self.skip_lf = true;
+                        }
+                        return LineEvent::Submit;
+                    }
+                    0x03 => {
+                        self.clear_line();
+                        if echo {
+                            let _ = out.write_str("^C\r\n");
+                        }
+                        return LineEvent::Cancel;
+                    }
+                    0x01 => self.home(echo, out),
+                    0x05 => self.end(echo, out),
+                    0x08 | 0x7F => self.backspace(echo, out),
+                    0x20..=0x7E => self.insert_byte(byte, echo, out),
+                    _ => {}
+                }
+                LineEvent::None
+            }
+            EscState::Esc => {
+                self.esc_state = match byte {
+                    b'[' => EscState::Csi,
+                    b'O' => EscState::Ss3,
+                    _ => EscState::Normal,
+                };
+                LineEvent::None
+            }
+            EscState::Csi => {
+                match byte {
+                    b'A' => {
+                        self.esc_state = EscState::Normal;
+                        self.history_prev(echo, out);
+                    }
+                    b'B' => {
+                        self.esc_state = EscState::Normal;
+                        self.history_next(echo, out);
+                    }
+                    b'C' => {
+                        self.esc_state = EscState::Normal;
+                        self.move_right(echo, out);
+                    }
+                    b'D' => {
+                        self.esc_state = EscState::Normal;
+                        self.move_left(echo, out);
+                    }
+                    b'H' => {
+                        self.esc_state = EscState::Normal;
+                        self.home(echo, out);
+                    }
+                    b'F' => {
+                        self.esc_state = EscState::Normal;
+                        self.end(echo, out);
+                    }
+                    b'0'..=b'9' => {
+                        self.esc_state = EscState::CsiParam(byte - b'0');
+                    }
+                    _ => {
+                        self.esc_state = EscState::Normal;
+                    }
+                }
+                LineEvent::None
+            }
+            EscState::CsiParam(p) => {
+                match byte {
+                    b'0'..=b'9' => {
+                        self.esc_state = EscState::CsiParam(
+                            p.saturating_mul(10).saturating_add(byte - b'0'),
+                        );
+                    }
+                    b'~' => {
+                        self.esc_state = EscState::Normal;
+                        match p {
+                            3 => self.delete_at_cursor(echo, out),
+                            1 | 7 => self.home(echo, out),
+                            4 | 8 => self.end(echo, out),
+                            _ => {}
+                        }
+                    }
+                    b';' | b'?' => {
+                        // Ignore intermediate CSI parameters until the final byte.
+                    }
+                    0x40..=0x7E => {
+                        self.esc_state = EscState::Normal;
+                    }
+                    _ => {
+                        self.esc_state = EscState::Normal;
+                    }
+                }
+                LineEvent::None
+            }
+            EscState::Ss3 => {
+                self.esc_state = EscState::Normal;
+                match byte {
+                    b'A' => self.history_prev(echo, out),
+                    b'B' => self.history_next(echo, out),
+                    b'C' => self.move_right(echo, out),
+                    b'D' => self.move_left(echo, out),
+                    b'H' => self.home(echo, out),
+                    b'F' => self.end(echo, out),
+                    _ => {}
+                }
+                LineEvent::None
+            }
+        }
+    }
+
+    /// Copy the completed line into `dst`, record it in history, and reset.
+    pub fn take_line(&mut self, dst: &mut [u8; SHELL_LINE_CAPACITY]) -> usize {
+        let len = self.len.min(SHELL_LINE_CAPACITY);
+        dst[..len].copy_from_slice(&self.buf[..len]);
+        if len > 0 {
+            let duplicate = self.history_count > 0
+                && self.history_lens[self.history_count - 1] == len
+                && self.history[self.history_count - 1][..len] == self.buf[..len];
+            if !duplicate {
+                if self.history_count < HISTORY_CAPACITY {
+                    let idx = self.history_count;
+                    self.history[idx][..len].copy_from_slice(&self.buf[..len]);
+                    self.history_lens[idx] = len;
+                    self.history_count += 1;
+                } else {
+                    self.history.copy_within(1..HISTORY_CAPACITY, 0);
+                    self.history_lens.copy_within(1..HISTORY_CAPACITY, 0);
+                    let idx = HISTORY_CAPACITY - 1;
+                    self.history[idx][..len].copy_from_slice(&self.buf[..len]);
+                    self.history_lens[idx] = len;
+                }
+            }
+        }
+        self.len = 0;
+        self.cursor = 0;
+        self.history_pos = None;
+        self.esc_state = EscState::Normal;
+        len
+    }
+
+    /// Discard the current editing buffer.
+    pub fn clear_line(&mut self) {
+        self.len = 0;
+        self.cursor = 0;
+        self.history_pos = None;
+        self.esc_state = EscState::Normal;
+    }
+}
+
+impl Default for LineEditor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Snapshot of router system status for the `show status` command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SystemStatus {
@@ -196,24 +598,20 @@ pub enum ShellAction {
 
 /// Interactive router CLI state machine.
 pub struct RouterShell {
-    line_buf: [u8; LINE_CAPACITY],
-    line_len: usize,
+    editor: LineEditor,
     /// Whether printable command input is echoed back to the output.
     pub echo: bool,
     /// Prompt written before each command line.
     pub prompt: &'static str,
-    skip_lf: bool,
 }
 
 impl RouterShell {
     /// Create a new shell state machine.
     pub fn new(echo: bool) -> Self {
         Self {
-            line_buf: [0u8; LINE_CAPACITY],
-            line_len: 0,
+            editor: LineEditor::new(),
             echo,
             prompt: "l2rt> ",
-            skip_lf: false,
         }
     }
 
@@ -232,23 +630,10 @@ impl RouterShell {
     ) -> ShellAction {
         let mut line = [0u8; LINE_CAPACITY];
         for &byte in input {
-            if byte == b'\n' && self.skip_lf {
-                self.skip_lf = false;
-                continue;
-            }
-            self.skip_lf = false;
-
-            match byte {
-                b'\r' | b'\n' => {
-                    if self.echo {
-                        let _ = out.write_str("\r\n");
-                    }
-                    let len = self.line_len;
-                    line[..len].copy_from_slice(&self.line_buf[..len]);
-                    self.line_len = 0;
-                    if byte == b'\r' {
-                        self.skip_lf = true;
-                    }
+            match self.editor.feed_byte(byte, self.echo, out) {
+                LineEvent::None => {}
+                LineEvent::Submit => {
+                    let len = self.editor.take_line(&mut line);
                     let line_str = core::str::from_utf8(&line[..len]).unwrap_or("");
                     let action = self.execute_line(line_str, ctrl, out);
                     if action != ShellAction::Continue {
@@ -256,34 +641,8 @@ impl RouterShell {
                     }
                     let _ = out.write_str(self.prompt);
                 }
-                0x03 => {
-                    // Ctrl-C cancels the current line and returns to a prompt.
-                    self.line_len = 0;
-                    if self.echo {
-                        let _ = out.write_str("^C\r\n");
-                    }
+                LineEvent::Cancel => {
                     let _ = out.write_str(self.prompt);
-                }
-                0x08 | 0x7F => {
-                    // Backspace / DEL.
-                    if self.line_len > 0 {
-                        self.line_len -= 1;
-                        if self.echo {
-                            let _ = out.write_str("\x08 \x08");
-                        }
-                    }
-                }
-                0x20..=0x7E => {
-                    if self.line_len < LINE_CAPACITY {
-                        self.line_buf[self.line_len] = byte;
-                        self.line_len += 1;
-                        if self.echo {
-                            let _ = out.write_char(byte as char);
-                        }
-                    }
-                }
-                _ => {
-                    // Ignore unsupported control bytes.
                 }
             }
         }
@@ -1710,7 +2069,9 @@ mod tests {
         let mut ctrl = MockControl::new();
         let mut out = ShellOutput::new();
 
-        let action = shell.feed_bytes(b"sh\x01ow\x1b status\t\r", &mut ctrl, &mut out);
+        // 0x01/0x05 are now Home/End and ESC starts an escape sequence, so
+        // exercise other unsupported control bytes here.
+        let action = shell.feed_bytes(b"sh\x0bow\x0b status\t\r", &mut ctrl, &mut out);
         assert_eq!(action, ShellAction::Continue);
         assert!(out.as_str().contains("Online cores: 4"));
     }
@@ -1777,5 +2138,127 @@ mod tests {
         assert!(text.contains(
             "Port 3 (tunnel) [enabled]: mac 02:00:00:00:00:10 ipv4 - ipv6 fd00::1/64 underlay 2001:db8::9\n"
         ));
+    }
+
+    #[test]
+    fn feed_bytes_arrow_keys_midline_insert() {
+        let mut shell = RouterShell::new(true);
+        let mut ctrl = MockControl::new();
+        let mut out = ShellOutput::new();
+
+        // "shw" + Left + 'o' + Right + " status" => "show status"
+        let action = shell.feed_bytes(b"shw\x1b[Do\x1b[C status\r", &mut ctrl, &mut out);
+        assert_eq!(action, ShellAction::Continue);
+        assert!(out.as_str().contains("Online cores: 4"), "output: {}", out.as_str());
+    }
+
+    #[test]
+    fn feed_bytes_midline_backspace_delete_home_end() {
+        let mut shell = RouterShell::new(true);
+        let mut ctrl = MockControl::new();
+        let mut out = ShellOutput::new();
+
+        // Mid-line Backspace: Home, move right 4, delete 'X' before 'w'.
+        shell.feed_bytes(
+            b"shoXw status\x01\x1b[C\x1b[C\x1b[C\x1b[C\x08\r",
+            &mut ctrl,
+            &mut out,
+        );
+        assert!(out.as_str().contains("Online cores: 4"), "output: {}", out.as_str());
+
+        // Mid-line Delete (ESC [ 3 ~), Home (ESC [ H), End (ESC [ F).
+        out.clear();
+        shell.feed_bytes(b"Xshow status\x1b[H\x1b[3~\x1b[F\r", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("Online cores: 4"), "output: {}", out.as_str());
+
+        // Ctrl-A Home and Ctrl-E End.
+        out.clear();
+        shell.feed_bytes(b"how status\x01s\x05\r", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("Online cores: 4"), "output: {}", out.as_str());
+
+        // ESC [ H Home + ESC [ F End.
+        out.clear();
+        shell.feed_bytes(b"how status\x1b[Hs\x1b[F\r", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("Online cores: 4"), "output: {}", out.as_str());
+    }
+
+    #[test]
+    fn feed_bytes_history_up_down_and_draft_restore() {
+        let mut shell = RouterShell::new(true);
+        let mut ctrl = MockControl::new();
+        let mut out = ShellOutput::new();
+
+        shell.feed_bytes(b"show status\r", &mut ctrl, &mut out);
+        shell.feed_bytes(b"stats\r", &mut ctrl, &mut out);
+        out.clear();
+
+        // Draft "help", Up twice recalls "show status", Down recalls "stats".
+        shell.feed_bytes(b"help\x1b[A\x1b[A\x1b[B\r", &mut ctrl, &mut out);
+        assert!(
+            out.as_str().contains("No worker statistics."),
+            "output: {}",
+            out.as_str()
+        );
+
+        out.clear();
+        // Draft "help", Up twice, Down twice restores the draft "help".
+        shell.feed_bytes(b"help\x1b[A\x1b[A\x1b[B\x1b[B\r", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("Commands:"), "output: {}", out.as_str());
+    }
+
+    #[test]
+    fn feed_bytes_ss3_arrow_sequences() {
+        let mut shell = RouterShell::new(true);
+        let mut ctrl = MockControl::new();
+        let mut out = ShellOutput::new();
+
+        // ESC O D (Left), ESC O C (Right).
+        shell.feed_bytes(b"shw\x1bODo\x1bOC status\r", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("Online cores: 4"), "output: {}", out.as_str());
+
+        // ESC O H (Home), ESC O F (End).
+        out.clear();
+        shell.feed_bytes(b"how status\x1bOHs\x1bOF\r", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("Online cores: 4"), "output: {}", out.as_str());
+
+        // ESC O A (Up) twice + ESC O B (Down) recalls the second command.
+        shell.feed_bytes(b"stats\r", &mut ctrl, &mut out);
+        out.clear();
+        shell.feed_bytes(b"\x1bOA\x1bOA\x1bOB\r", &mut ctrl, &mut out);
+        assert!(
+            out.as_str().contains("No worker statistics."),
+            "output: {}",
+            out.as_str()
+        );
+    }
+
+    #[test]
+    fn line_editor_history_dedup_and_capacity() {
+        let mut editor = LineEditor::new();
+        let mut out = ShellOutput::new();
+        let mut line = [0u8; SHELL_LINE_CAPACITY];
+
+        for i in 0..(HISTORY_CAPACITY + 2) {
+            for _ in 0..=i {
+                editor.feed_byte(b'a', false, &mut out);
+            }
+            editor.feed_byte(b'\r', false, &mut out);
+            assert_eq!(editor.take_line(&mut line), i + 1);
+        }
+        // Duplicate of most recent line is not added.
+        let latest = HISTORY_CAPACITY + 1;
+        for _ in 0..=latest {
+            editor.feed_byte(b'a', false, &mut out);
+        }
+        editor.feed_byte(b'\r', false, &mut out);
+        editor.take_line(&mut line);
+        assert_eq!(editor.history_count, HISTORY_CAPACITY);
+
+        // Oldest entry was shifted out; Up still recalls the latest line.
+        editor.feed_byte(0x1b, false, &mut out);
+        editor.feed_byte(b'[', false, &mut out);
+        editor.feed_byte(b'A', false, &mut out);
+        assert_eq!(editor.take_line(&mut line), latest + 1);
+        assert!(line[..=latest].iter().all(|&b| b == b'a'));
     }
 }
