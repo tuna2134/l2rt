@@ -9,10 +9,13 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use l2rt_core::bridge::FdbEntry;
 use l2rt_core::etherip::{self, EtherIpTunnelConfig};
-use l2rt_core::junos::JunosShell;
+use l2rt_core::junos::{
+    InterfaceConfig, JunosConfig, JunosShell, TunnelKind, TunnelStanza,
+};
 use l2rt_core::netstack::{
     ManagementStack, SSH_PORT, StackConfig, StackStorage,
 };
+use l2rt_core::persist::{self, MemoryConfigStorage};
 use l2rt_core::pipeline::{
     PacketWork, RouterConfig, SharedRouterState, TxPacket, WorkerContext, WorkerStats,
     MAX_TX_BATCH,
@@ -35,6 +38,7 @@ use crate::rng::rdtsc;
 use crate::serial_println;
 use crate::smp;
 use crate::ssh_client::SshTestClient;
+use crate::storage;
 use crate::virtio_net;
 
 pub const LAN_PORT: PortId = PortId(0);
@@ -101,6 +105,12 @@ impl KernelShell {
         }
     }
 
+    #[cfg(feature = "interactive")]
+    fn apply_config(&mut self, config: JunosConfig) {
+        self.junos.active = config;
+        self.junos.candidate = config;
+    }
+
     #[cfg_attr(not(feature = "interactive"), allow(dead_code))]
     fn write_banner_and_prompt(&self, out: &mut ShellOutput) {
         self.junos.write_banner_and_prompt(out);
@@ -121,7 +131,39 @@ impl KernelShell {
                 }
             }
         }
-        self.junos.execute_line(line, ctrl, out)
+        let is_commit = self.junos.config_mode
+            && trimmed
+                .split_whitespace()
+                .next()
+                .map(|command| command.eq_ignore_ascii_case("commit"))
+                .unwrap_or(false);
+        let before_len = out.len();
+        let action = self.junos.execute_line(line, ctrl, out);
+        #[cfg(feature = "interactive")]
+        if is_commit && storage::is_available() {
+            let appended = &out.as_bytes()[before_len.min(out.len())..];
+            if contains_bytes(appended, b"commit complete") {
+                let mut disk = storage::VirtioBlkConfigStorage::new();
+                match persist::save_config(&mut disk, &self.junos.active) {
+                    Ok(len) => {
+                        let _ = writeln!(
+                            out,
+                            "[persist] configuration saved to disk ({} bytes)",
+                            len
+                        );
+                    }
+                    Err(_) => {
+                        let _ = writeln!(
+                            out,
+                            "[persist] failed to save configuration to disk"
+                        );
+                    }
+                }
+            }
+        }
+        #[cfg(not(feature = "interactive"))]
+        let _ = (is_commit, before_len);
+        action
     }
 
     fn feed_bytes(
@@ -286,7 +328,7 @@ static SHARED_LIVE: SharedRouterState = SharedRouterState::new(ROUTER_CONFIG);
 // Dedicated static stack for self-tests and the interactive loop
 // ---------------------------------------------------------------------------
 
-const ROUTER_STACK_SIZE: usize = 512 * 1024;
+const ROUTER_STACK_SIZE: usize = 2 * 1024 * 1024;
 
 #[repr(C, align(16))]
 struct RouterStack([u8; ROUTER_STACK_SIZE]);
@@ -1507,6 +1549,112 @@ fn run_junos_selftest() -> bool {
     out.as_str().contains("admin@edge1> ")
 }
 
+fn build_persisted_test_config() -> JunosConfig {
+    let mut config = JunosConfig::new();
+    config.set_host_name("l2rt-persisted");
+    config.tcp_mss = 1340;
+
+    let mut iface = InterfaceConfig::EMPTY;
+    iface.set_name("ge-0/0/0");
+    iface.ipv4 = Some(Ipv4Cidr::new(Ipv4Addr::new(192, 0, 2, 1), 24));
+    iface.ipv6 = Some(Ipv6Cidr::new(
+        Ipv6Addr::from_segments([0x2001, 0x0db8, 0, 0x10, 0, 0, 0, 1]),
+        64,
+    ));
+    iface.valid = true;
+    config.interfaces[0] = iface;
+
+    let mut tunnel = TunnelStanza::EMPTY;
+    tunnel.set_name("vxlan-persist");
+    tunnel.kind = TunnelKind::Vxlan;
+    tunnel.vni = 120;
+    tunnel.local_v4 = Some(Ipv4Addr::new(10, 0, 0, 1));
+    tunnel.remote_v4 = Some(Ipv4Addr::new(10, 0, 0, 2));
+    tunnel.dst_port = 4789;
+    tunnel.mtu = 1450;
+    tunnel.valid = true;
+    config.tunnels[0] = tunnel;
+
+    config.static_routes_v4[0] = (
+        Ipv4Cidr::new(Ipv4Addr::new(172, 16, 0, 0), 12),
+        Ipv4Addr::new(10, 0, 0, 2),
+        LAN_PORT,
+        7,
+    );
+    config.static_routes_v4_len = 1;
+    config
+}
+
+fn run_persist_selftest() -> bool {
+    let expected = build_persisted_test_config();
+    if expected.validate().is_err() {
+        serial_println!("[selftest] FAIL: persisted test config invalid");
+        return false;
+    }
+
+    // Always validate the container codec and in-memory storage backend.
+    let mut encoded = [0u8; persist::MAX_PERSISTED_BYTES];
+    let encoded_len = match persist::encode_config(&expected, &mut encoded) {
+        Ok(len) => len,
+        Err(_) => {
+            serial_println!("[selftest] FAIL: persist encode_config failed");
+            return false;
+        }
+    };
+    match persist::decode_config(&encoded[..encoded_len]) {
+        Ok(decoded) if decoded == expected => {}
+        _ => {
+            serial_println!("[selftest] FAIL: persist decode_config mismatch");
+            return false;
+        }
+    }
+    let mut memory = MemoryConfigStorage::new();
+    if persist::save_config(&mut memory, &expected).is_err() {
+        serial_println!("[selftest] FAIL: persist MemoryConfigStorage save failed");
+        return false;
+    }
+    match persist::load_config(&memory) {
+        Ok(loaded) if loaded == expected => {}
+        _ => {
+            serial_println!("[selftest] FAIL: persist MemoryConfigStorage load mismatch");
+            return false;
+        }
+    }
+
+    if !storage::is_available() {
+        serial_println!("[selftest] PASS: Persistent config (memory + CRC32)");
+        return true;
+    }
+
+    let mut disk = storage::VirtioBlkConfigStorage::new();
+    match persist::load_config(&disk) {
+        Ok(config) if config.host_name_str() == "l2rt-persisted" => {
+            serial_println!(
+                "[persist] reboot-persisted config restored: host-name=l2rt-persisted"
+            );
+        }
+        _ => {
+            if persist::save_config(&mut disk, &expected).is_err() {
+                serial_println!("[selftest] FAIL: persist VirtIO-Blk save failed");
+                return false;
+            }
+            match persist::load_config(&disk) {
+                Ok(loaded) if loaded == expected => {}
+                _ => {
+                    serial_println!("[selftest] FAIL: persist VirtIO-Blk load mismatch");
+                    return false;
+                }
+            }
+            serial_println!(
+                "[persist] saved and verified config on VirtIO-Blk disk: host-name=l2rt-persisted"
+            );
+        }
+    }
+
+    serial_println!("[selftest] PASS: Persistent config (VirtIO-Blk + CRC32)");
+    true
+}
+
 extern "C" fn router_selftest_entry(_argument: usize) -> u64 {
     let mut ok = true;
 
@@ -1547,6 +1695,13 @@ extern "C" fn router_selftest_entry(_argument: usize) -> u64 {
         ok = false;
     }
 
+    if run_persist_selftest() {
+        // PASS line emitted by the persistence self-test itself.
+    } else {
+        serial_println!("[selftest] FAIL: Persistent config self-test failed");
+        ok = false;
+    }
+
     if ok { 1 } else { 0 }
 }
 
@@ -1559,6 +1714,41 @@ pub fn run_self_tests() -> bool {
         )
     };
     result != 0
+}
+
+// ---------------------------------------------------------------------------
+// Persistent configuration startup restore
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "interactive")]
+fn restore_persisted_config(control: &mut KernelRouterControl) -> Option<JunosConfig> {
+    if !storage::is_available() {
+        return None;
+    }
+    let disk = storage::VirtioBlkConfigStorage::new();
+    let config = match persist::load_config(&disk) {
+        Ok(config) => config,
+        Err(_) => return None,
+    };
+    for route in config
+        .static_routes_v4
+        .iter()
+        .take(config.static_routes_v4_len)
+    {
+        let _ = control.add_route_v4(route.0, Some(route.1), route.2, route.3);
+    }
+    for route in config
+        .static_routes_v6
+        .iter()
+        .take(config.static_routes_v6_len)
+    {
+        let _ = control.add_route_v6(route.0, Some(route.1), route.2, route.3);
+    }
+    serial_println!(
+        "[persist] restored config from disk: host-name={}",
+        config.host_name_str()
+    );
+    Some(config)
 }
 
 // ---------------------------------------------------------------------------
@@ -1610,6 +1800,11 @@ mod interactive {
         );
         let mut serial_shell = KernelShell::new(true);
         let mut ssh_shell = KernelShell::new(false);
+        let restored_config = restore_persisted_config(&mut control);
+        if let Some(config) = restored_config {
+            serial_shell.apply_config(config);
+            ssh_shell.apply_config(config);
+        }
         let mut serial_out = ShellOutput::new();
         let mut ssh_shell_out = ShellOutput::new();
 
@@ -1645,7 +1840,9 @@ mod interactive {
                 match action {
                     ShellAction::Continue => {}
                     ShellAction::ExitSession => {
+                        let active = serial_shell.junos.active;
                         serial_shell = KernelShell::new(true);
+                        serial_shell.apply_config(active);
                         serial_shell.write_banner_and_prompt(&mut serial_out);
                         serial::write_bytes(serial_out.as_bytes());
                         serial_out.clear();
@@ -1741,6 +1938,9 @@ mod interactive {
                 if SSH_LIVE_SLOT.install(SshServerConfig::default_config()) {
                     live_session_present = true;
                     ssh_shell = KernelShell::new(false);
+                    if let Some(config) = restored_config {
+                        ssh_shell.apply_config(config);
+                    }
                     ssh_shell_announced = false;
                     ssh_pending_len = 0;
                     ssh_pending_off = 0;
@@ -1822,7 +2022,9 @@ mod interactive {
                     match action {
                         ShellAction::Continue => {}
                         ShellAction::ExitSession => {
+                            let active = ssh_shell.junos.active;
                             ssh_shell = KernelShell::new(false);
+                            ssh_shell.apply_config(active);
                             ssh_shell_announced = false;
                         }
                         ShellAction::Shutdown => {

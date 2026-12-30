@@ -10,6 +10,7 @@ mod router_ctl;
 mod serial;
 mod smp;
 mod ssh_client;
+mod storage;
 mod uefi;
 mod virtio_net;
 
@@ -273,6 +274,23 @@ pub extern "efiapi" fn efi_main(
             device.device_id,
             device.bar0
         );
+        if storage::is_virtio_blk(&device) {
+            if storage::init_device(&device) {
+                serial_println!(
+                    "[virtio-blk] initialized device at 00:{:02x}.{} io={:#06x} capacity={} sectors",
+                    device.device,
+                    device.function,
+                    device.bar0 & !0x3,
+                    storage::capacity_sectors()
+                );
+            } else {
+                serial_println!(
+                    "[virtio-blk] found device at 00:{:02x}.{} but legacy I/O BAR0 unavailable",
+                    device.device,
+                    device.function
+                );
+            }
+        }
         if virtio_net::is_virtio_net(&device) {
             if virtio_net::init_device(&device) {
                 serial_println!(

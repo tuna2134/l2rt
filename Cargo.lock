@@ -315,8 +315,12 @@ dependencies = [
 name = "l2rt-kernel"
 version = "0.1.0"
 dependencies = [
+ "chacha20",
  "getrandom",
  "l2rt-core",
+ "poly1305",
+ "sha2",
+ "x25519-dalek",
 ]
 
 [[package]]

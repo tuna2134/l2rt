@@ -14,5 +14,6 @@ pub mod netstack;
 pub mod ssh;
 pub mod shell;
 pub mod junos;
+pub mod persist;
 
 pub use types::{Ipv6Addr, MacAddr, PacketBuf, PortId, RouterError, MAX_PACKET_SIZE};

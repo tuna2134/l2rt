@@ -22,6 +22,12 @@ ESP_DIR="target/esp"
 mkdir -p "$ESP_DIR/EFI/BOOT"
 cp "$EFI_BIN" "$ESP_DIR/EFI/BOOT/BOOTX64.EFI"
 
+CONFIG_IMG="${CONFIG_IMG:-target/l2rt-config.img}"
+if [[ ! -f "$CONFIG_IMG" ]]; then
+  mkdir -p "$(dirname "$CONFIG_IMG")"
+  dd if=/dev/zero of="$CONFIG_IMG" bs=1M count=1 status=none
+fi
+
 if [[ "$MODE" == "interactive" ]]; then
   echo "[run-qemu] Starting interactive mode (Serial on stdio, SSH forwarded on tcp::2222 -> :22, user=admin pass=l2rt)"
   echo "[run-qemu] Use 'shutdown' in l2rt> shell or Ctrl-A X to exit QEMU."
@@ -36,6 +42,8 @@ if [[ "$MODE" == "interactive" ]]; then
     -device virtio-net-pci,netdev=wan0,mac=52:54:00:12:34:01,disable-modern=on \
     -netdev user,id=lan0 \
     -device virtio-net-pci,netdev=lan0,mac=52:54:00:12:34:02,disable-modern=on \
+    -drive file="$CONFIG_IMG",format=raw,if=none,id=cfg0 \
+    -device virtio-blk-pci,drive=cfg0,disable-modern=on \
     -serial mon:stdio \
     -display none \
     -no-reboot \
@@ -57,6 +65,8 @@ timeout 25s qemu-system-x86_64 \
   -device virtio-net-pci,netdev=wan0,mac=52:54:00:12:34:01,disable-modern=on \
   -netdev user,id=lan0 \
   -device virtio-net-pci,netdev=lan0,mac=52:54:00:12:34:02,disable-modern=on \
+  -drive file="$CONFIG_IMG",format=raw,if=none,id=cfg0 \
+  -device virtio-blk-pci,drive=cfg0,disable-modern=on \
   -serial file:"$SERIAL_LOG" \
   -display none \
   -no-reboot \
