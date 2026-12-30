@@ -4,13 +4,15 @@
 
 use core::arch::global_asm;
 use core::cell::UnsafeCell;
-use core::fmt::{self, Write as _};
+use core::fmt;
+#[cfg(feature = "interactive")]
+use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use l2rt_core::bridge::FdbEntry;
 use l2rt_core::etherip::{self, EtherIpTunnelConfig};
 use l2rt_core::junos::{
-    InterfaceConfig, JunosConfig, JunosShell, TunnelKind, TunnelStanza,
+    BridgeDomainStanza, InterfaceConfig, JunosConfig, JunosShell, TunnelKind, TunnelStanza,
 };
 use l2rt_core::netstack::{
     ManagementStack, SSH_PORT, StackConfig, StackStorage,
@@ -24,8 +26,8 @@ use l2rt_core::routing::{
     ArpEntry, Ipv4Addr, Ipv4Cidr, Ipv6Cidr, NdpEntry, RouteV4, RouteV6,
 };
 use l2rt_core::shell::{
-    InterfaceInfo, InterfaceState, RouterControl, RouterShell, ShellAction, ShellOutput,
-    SystemStatus,
+    InterfaceInfo, InterfaceState, LineEditor, LineEvent, RouterControl, RouterShell,
+    ShellAction, ShellOutput, SystemStatus, SHELL_LINE_CAPACITY,
 };
 use l2rt_core::ssh::{SshServerConfig, SshServerSession};
 use l2rt_core::tunnel::{L2TunnelCodec, TunnelConfig, TunnelRegistry};
@@ -112,8 +114,6 @@ fn now_ms() -> i64 {
 // JunosShell wrapper preserving legacy operational commands
 // ---------------------------------------------------------------------------
 
-const SHELL_LINE_CAPACITY: usize = 256;
-
 /// Serial/SSH shell front-end built on `l2rt_core::junos::JunosShell`.
 ///
 /// JunosShell provides operational (`admin@l2rt> `) and configuration
@@ -122,18 +122,14 @@ const SHELL_LINE_CAPACITY: usize = 256;
 /// available.
 struct KernelShell {
     junos: JunosShell,
-    line_buf: [u8; SHELL_LINE_CAPACITY],
-    line_len: usize,
-    skip_lf: bool,
+    editor: LineEditor,
 }
 
 impl KernelShell {
     fn new(echo: bool) -> Self {
         Self {
             junos: JunosShell::new(echo),
-            line_buf: [0u8; SHELL_LINE_CAPACITY],
-            line_len: 0,
-            skip_lf: false,
+            editor: LineEditor::new(),
         }
     }
 
@@ -205,25 +201,12 @@ impl KernelShell {
         ctrl: &mut KernelRouterControl,
         out: &mut ShellOutput,
     ) -> ShellAction {
+        let mut line = [0u8; SHELL_LINE_CAPACITY];
         for &byte in input {
-            if byte == b'\n' && self.skip_lf {
-                self.skip_lf = false;
-                continue;
-            }
-            self.skip_lf = false;
-
-            match byte {
-                b'\r' | b'\n' => {
-                    if self.junos.echo {
-                        let _ = out.write_str("\r\n");
-                    }
-                    let mut line = [0u8; SHELL_LINE_CAPACITY];
-                    let len = self.line_len;
-                    line[..len].copy_from_slice(&self.line_buf[..len]);
-                    self.line_len = 0;
-                    if byte == b'\r' {
-                        self.skip_lf = true;
-                    }
+            match self.editor.feed_byte(byte, self.junos.echo, out) {
+                LineEvent::None => {}
+                LineEvent::Submit => {
+                    let len = self.editor.take_line(&mut line);
                     let line_str = core::str::from_utf8(&line[..len]).unwrap_or("");
                     let action = self.execute_line(line_str, ctrl, out);
                     if action != ShellAction::Continue {
@@ -231,31 +214,9 @@ impl KernelShell {
                     }
                     self.junos.write_prompt(out);
                 }
-                0x03 => {
-                    self.line_len = 0;
-                    if self.junos.echo {
-                        let _ = out.write_str("^C\r\n");
-                    }
+                LineEvent::Cancel => {
                     self.junos.write_prompt(out);
                 }
-                0x08 | 0x7F => {
-                    if self.line_len > 0 {
-                        self.line_len -= 1;
-                        if self.junos.echo {
-                            let _ = out.write_str("\x08 \x08");
-                        }
-                    }
-                }
-                0x20..=0x7E => {
-                    if self.line_len < SHELL_LINE_CAPACITY {
-                        self.line_buf[self.line_len] = byte;
-                        self.line_len += 1;
-                        if self.junos.echo {
-                            let _ = out.write_char(byte as char);
-                        }
-                    }
-                }
-                _ => {}
             }
         }
         ShellAction::Continue
@@ -454,6 +415,8 @@ pub struct KernelRouterControl {
     tunnel: Option<EtherIpTunnelConfig>,
     tunnel_logical_ipv6: Option<Ipv6Cidr>,
     tunnel_disabled: bool,
+    bridge_active: bool,
+    bridge_nic_mask: u8,
     ssh_connected: bool,
     ssh_authenticated: bool,
     clock_ms: i64,
@@ -484,6 +447,8 @@ impl KernelRouterControl {
             tunnel: None,
             tunnel_logical_ipv6: None,
             tunnel_disabled: false,
+            bridge_active: false,
+            bridge_nic_mask: 0,
             ssh_connected: false,
             ssh_authenticated: false,
             clock_ms: now_ms(),
@@ -511,6 +476,8 @@ impl KernelRouterControl {
             tunnel: Some(tunnel),
             tunnel_logical_ipv6: None,
             tunnel_disabled: false,
+            bridge_active: false,
+            bridge_nic_mask: 0,
             ssh_connected: false,
             ssh_authenticated: false,
             clock_ms: now_ms(),
@@ -619,7 +586,55 @@ impl KernelRouterControl {
             self.tunnel = None;
             self.tunnel_logical_ipv6 = None;
             self.tunnel_disabled = false;
+            if self.is_live {
+                self.shared.remove_port(self.tunnel_port_id());
+            }
         }
+        if self.is_live && self.tunnel_disabled {
+            self.shared.remove_port(self.tunnel_port_id());
+        }
+
+        let mut bridge_active = false;
+        let mut bridge_nic_mask = 0u8;
+        let mut bridge_has_tunnel = false;
+        for bd in config.bridge_domains.iter().filter(|bd| bd.valid) {
+            if bd.member_count < 2 {
+                continue;
+            }
+            bridge_active = true;
+            for index in 0..bd.member_count {
+                let Some(member) = bd.member(index) else {
+                    continue;
+                };
+                if let Some(slot) = interface_name_slot(member) {
+                    if slot < virtio_net::MAX_NICS {
+                        bridge_nic_mask |= 1u8 << slot;
+                        let _ = self.shared.add_lan_port(PortId(slot as u16));
+                    }
+                } else if config.find_tunnel(member).is_some() {
+                    if let Some(cfg) = self.tunnel {
+                        if !self.tunnel_disabled {
+                            bridge_has_tunnel = true;
+                            let _ = self
+                                .shared
+                                .add_tunnel_port(self.tunnel_port_id(), cfg);
+                        }
+                    }
+                }
+            }
+        }
+        if self.is_live {
+            for slot in 0..virtio_net::MAX_NICS {
+                if (bridge_nic_mask & (1u8 << slot)) == 0 {
+                    self.shared.remove_port(PortId(slot as u16));
+                }
+            }
+            if !bridge_has_tunnel && (self.tunnel.is_none() || self.tunnel_disabled) {
+                self.shared.remove_port(self.tunnel_port_id());
+            }
+        }
+        self.bridge_active = bridge_active;
+        self.bridge_nic_mask = bridge_nic_mask;
     }
 
     fn set_ssh_status(&mut self, connected: bool, authenticated: bool) {
@@ -1838,6 +1853,27 @@ fn run_interface_policy_selftest() -> bool {
         return false;
     }
 
+    // A bridge domain with two member NICs activates the live L2 bridge and
+    // records the bridged NIC bitmask; removing it clears both.
+    let mut br = BridgeDomainStanza::EMPTY;
+    if !br.set_name("br0")
+        || br.add_member("eth0").is_err()
+        || br.add_member("eth1").is_err()
+    {
+        return false;
+    }
+    br.valid = true;
+    config.bridge_domains[0] = br;
+    control.apply_junos_config(&config);
+    if !control.bridge_active || control.bridge_nic_mask != 0b11 {
+        return false;
+    }
+    config.bridge_domains[0] = BridgeDomainStanza::EMPTY;
+    control.apply_junos_config(&config);
+    if control.bridge_active || control.bridge_nic_mask != 0 {
+        return false;
+    }
+
     serial_println!(
         "[selftest] PASS: Interface policy (VirtIO MAC, RA SLAAC, underlay/logical split, states)"
     );
@@ -2394,6 +2430,14 @@ mod interactive {
 
         let mut rx_frames = [PacketBuf::new(); 32];
         let mut tx_frames = [PacketBuf::new(); 32];
+        let mut bridge_worker = WorkerContext::new(0, ROUTER_CONFIG.reassembly_timeout_ticks);
+        let mut bridge_works = [PacketWork {
+            ingress_port: PortId(0),
+            packet: PacketBuf::new(),
+            tick: 0,
+        }; 32];
+        let mut bridge_tx = [TxPacket::default(); MAX_TX_BATCH];
+        let mut nic_tx_buf = [PacketBuf::new(); MAX_TX_BATCH];
         let mut tcp_in = [0u8; 4096];
         let mut shell_in = [0u8; 512];
         let mut tcp_out = [0u8; 4096];
@@ -2449,6 +2493,7 @@ mod interactive {
             let tick_amount = router_tick();
             let millis = now_ms();
             let mut tcp_in_len = 0usize;
+            let mut rx_nic0_count = 0usize;
 
             // Periodic Router Solicitation retries (RFC 4861): if autoconf is
             // enabled but no RA-derived address exists yet (e.g. the bridge
@@ -2480,6 +2525,7 @@ mod interactive {
                 let mut received = 0usize;
                 if has_nic {
                     received = virtio_net::poll_rx_batch(0, &mut rx_frames[..]);
+                    rx_nic0_count = received;
                     if received > 0 {
                         had_activity = true;
                     }
@@ -2527,6 +2573,77 @@ mod interactive {
                 ssh_pending_off = 0;
             }
 
+            // ---- Live L2 bridge data plane -------------------------------------
+            if has_nic && control.bridge_active {
+                let nic_total = virtio_net::nic_count().min(virtio_net::MAX_NICS);
+                for nic_idx in 0..nic_total {
+                    if (control.bridge_nic_mask & (1u8 << nic_idx)) == 0 {
+                        continue;
+                    }
+                    let n = if nic_idx == 0 {
+                        rx_nic0_count
+                    } else {
+                        let count = virtio_net::poll_rx_batch(nic_idx, &mut rx_frames[..]);
+                        if count > 0 {
+                            had_activity = true;
+                        }
+                        count
+                    };
+                    if n == 0 {
+                        continue;
+                    }
+                    for i in 0..n {
+                        bridge_works[i].ingress_port = PortId(nic_idx as u16);
+                        bridge_works[i].tick = tick_amount;
+                        bridge_works[i].packet.copy_from_packet(&rx_frames[i]);
+                    }
+                    let emitted = bridge_worker.process_batch(
+                        &SHARED_LIVE,
+                        &bridge_works[..n],
+                        &mut bridge_tx,
+                    );
+                    if emitted == 0 {
+                        continue;
+                    }
+                    had_activity = true;
+                    for egress_nic in 0..nic_total {
+                        let mut out_n = 0usize;
+                        for tx in bridge_tx.iter().take(emitted) {
+                            let target = if tx.egress_port == control.tunnel_port_id() {
+                                0usize
+                            } else if (tx.egress_port.0 as usize) < nic_total {
+                                let port_idx = tx.egress_port.0 as usize;
+                                if (control.bridge_nic_mask & (1u8 << port_idx)) == 0 {
+                                    continue;
+                                }
+                                port_idx
+                            } else {
+                                continue;
+                            };
+                            if target == egress_nic && out_n < nic_tx_buf.len() {
+                                nic_tx_buf[out_n].copy_from_packet(&tx.packet);
+                                out_n += 1;
+                            }
+                        }
+                        if out_n > 0 {
+                            let mut sent = virtio_net::send_tx_batch(
+                                egress_nic,
+                                &nic_tx_buf[..out_n],
+                            );
+                            let mut spins = 0usize;
+                            while sent < out_n && spins < 2000 {
+                                core::hint::spin_loop();
+                                sent += virtio_net::send_tx_batch(
+                                    egress_nic,
+                                    &nic_tx_buf[sent..out_n],
+                                );
+                                spins += 1;
+                            }
+                        }
+                    }
+                }
+            }
+
             // ---- SSH session lifecycle -----------------------------------------
             if !tcp_connected {
                 if live_session_present {
@@ -2541,7 +2658,7 @@ mod interactive {
             } else if !live_session_present {
                 if SSH_LIVE_SLOT.install(SshServerConfig::default_config()) {
                     live_session_present = true;
-                    ssh_shell = KernelShell::new(false);
+                    ssh_shell = KernelShell::new(true);
                     if let Some(config) = restored_config {
                         ssh_shell.apply_config(config);
                     }
@@ -2611,6 +2728,11 @@ mod interactive {
                 ssh_shell_out.clear();
                 shell_in_len = 0;
                 announce_banner = false;
+                let _ = MGMT_LIVE.with(|stack| {
+                    stack.ssh_close();
+                    let _ = stack.poll(millis);
+                    drain_tx_to_nic(stack, &mut tx_frames, has_nic);
+                });
             }
             control.set_ssh_status(tcp_connected && live_session_present, ssh_authenticated);
 
@@ -2630,9 +2752,20 @@ mod interactive {
                         ShellAction::Continue => {}
                         ShellAction::ExitSession => {
                             let active = ssh_shell.junos.active;
-                            ssh_shell = KernelShell::new(false);
+                            ssh_shell = KernelShell::new(true);
                             ssh_shell.apply_config(active);
+                            SSH_LIVE_SLOT.clear();
+                            live_session_present = false;
+                            ssh_authenticated = false;
                             ssh_shell_announced = false;
+                            ssh_pending_len = 0;
+                            ssh_pending_off = 0;
+                            ssh_shell_out.clear();
+                            let _ = MGMT_LIVE.with(|stack| {
+                                stack.ssh_close();
+                                let _ = stack.poll(millis);
+                                drain_tx_to_nic(stack, &mut tx_frames, has_nic);
+                            });
                         }
                         ShellAction::Shutdown => {
                             qemu_exit(0x10);
@@ -2684,6 +2817,11 @@ mod interactive {
                 ssh_pending_len = 0;
                 ssh_pending_off = 0;
                 ssh_shell_out.clear();
+                let _ = MGMT_LIVE.with(|stack| {
+                    stack.ssh_close();
+                    let _ = stack.poll(millis);
+                    drain_tx_to_nic(stack, &mut tx_frames, has_nic);
+                });
             }
 
             if ssh_pending_len > 0 {

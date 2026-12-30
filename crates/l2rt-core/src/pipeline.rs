@@ -651,6 +651,18 @@ impl SharedRouterState {
         self.register_port(port, PortKind::Tunnel(cfg))
     }
 
+    /// Remove a port from both the port registry and the L2 bridge (also
+    /// invalidating any FDB entries learned on that port).
+    pub fn remove_port(&self, port: PortId) {
+        let mut ports = self.port_kinds.lock();
+        for slot in ports.iter_mut() {
+            if matches!(slot, Some((p, _)) if *p == port) {
+                *slot = None;
+            }
+        }
+        self.bridge.lock().remove_port(port);
+    }
+
     /// Look up the kind/configuration of a registered port.
     pub fn port_kind(&self, port: PortId) -> Option<PortKind> {
         let ports = self.port_kinds.lock();

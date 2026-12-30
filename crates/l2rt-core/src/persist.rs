@@ -365,8 +365,8 @@ impl RouterControl for NoopControl {
 mod tests {
     use super::*;
     use crate::junos::{
-        InterfaceConfig, TunnelKind, TunnelStanza, MAX_JUNOS_INTERFACES, MAX_JUNOS_STATIC_V4,
-        MAX_JUNOS_STATIC_V6, MAX_JUNOS_TUNNELS,
+        BridgeDomainStanza, InterfaceConfig, TunnelKind, TunnelStanza, MAX_JUNOS_INTERFACES,
+        MAX_JUNOS_STATIC_V4, MAX_JUNOS_STATIC_V6, MAX_JUNOS_TUNNELS,
     };
 
     fn full_config() -> JunosConfig {
@@ -591,5 +591,29 @@ mod tests {
             Ipv6Addr::from_segments([0xfd00, 0, 0, 0, 0, 0, 0, 1]),
             64,
         )));
+    }
+
+    #[test]
+    fn bridge_domain_roundtrip() {
+        let mut config = JunosConfig::new();
+        assert!(config.set_host_name("edge-bridge"));
+        let mut bd = BridgeDomainStanza::EMPTY;
+        assert!(bd.set_name("br0"));
+        assert!(bd.add_member("eth0").is_ok());
+        assert!(bd.add_member("eth1").is_ok());
+        assert!(bd.add_member("etherip0").is_ok());
+        bd.valid = true;
+        config.bridge_domains[0] = bd;
+        assert!(config.validate().is_ok());
+
+        let mut buf = [0u8; MAX_PERSISTED_BYTES];
+        let len = encode_config(&config, &mut buf).expect("encode");
+        let decoded = decode_config(&buf[..len]).expect("decode");
+        assert_eq!(decoded, config);
+        let decoded_bd = decoded.find_bridge_domain("br0").expect("bridge domain");
+        assert_eq!(decoded_bd.member_count, 3);
+        assert_eq!(decoded_bd.member(0), Some("eth0"));
+        assert_eq!(decoded_bd.member(1), Some("eth1"));
+        assert_eq!(decoded_bd.member(2), Some("etherip0"));
     }
 }

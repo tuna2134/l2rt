@@ -22,6 +22,10 @@ pub const MAX_JUNOS_TUNNELS: usize = 8;
 pub const MAX_JUNOS_STATIC_V4: usize = 32;
 /// Maximum number of IPv6 static routes.
 pub const MAX_JUNOS_STATIC_V6: usize = 32;
+/// Maximum number of configured bridge domains.
+pub const MAX_JUNOS_BRIDGE_DOMAINS: usize = 4;
+/// Maximum number of member interfaces per bridge domain.
+pub const MAX_BRIDGE_MEMBERS: usize = 8;
 
 const NAME_CAPACITY: usize = 32;
 const HIERARCHY_CAPACITY: usize = 128;
@@ -201,6 +205,85 @@ impl Default for TunnelStanza {
     }
 }
 
+/// A configured bridge domain stanza.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BridgeDomainStanza {
+    pub name: [u8; NAME_CAPACITY],
+    pub name_len: usize,
+    pub members: [[u8; NAME_CAPACITY]; MAX_BRIDGE_MEMBERS],
+    pub member_lens: [usize; MAX_BRIDGE_MEMBERS],
+    pub member_count: usize,
+    pub valid: bool,
+}
+
+impl BridgeDomainStanza {
+    pub const EMPTY: Self = Self {
+        name: [0u8; NAME_CAPACITY],
+        name_len: 0,
+        members: [[0u8; NAME_CAPACITY]; MAX_BRIDGE_MEMBERS],
+        member_lens: [0usize; MAX_BRIDGE_MEMBERS],
+        member_count: 0,
+        valid: false,
+    };
+
+    pub fn name(&self) -> &str {
+        name_str(&self.name, self.name_len)
+    }
+
+    pub fn set_name(&mut self, name: &str) -> bool {
+        copy_name(&mut self.name, &mut self.name_len, name)
+    }
+
+    pub fn member(&self, index: usize) -> Option<&str> {
+        if index >= self.member_count || index >= MAX_BRIDGE_MEMBERS {
+            return None;
+        }
+        Some(name_str(&self.members[index], self.member_lens[index]))
+    }
+
+    pub fn has_member(&self, name: &str) -> bool {
+        let count = self.member_count.min(MAX_BRIDGE_MEMBERS);
+        (0..count).any(|i| self.member(i) == Some(name))
+    }
+
+    pub fn add_member(&mut self, name: &str) -> Result<(), &'static str> {
+        if name.is_empty() || name.len() > NAME_CAPACITY {
+            return Err("invalid bridge member name");
+        }
+        if self.has_member(name) {
+            return Ok(());
+        }
+        if self.member_count >= MAX_BRIDGE_MEMBERS {
+            return Err("bridge domain member table full");
+        }
+        let index = self.member_count;
+        if !copy_name(&mut self.members[index], &mut self.member_lens[index], name) {
+            return Err("invalid bridge member name");
+        }
+        self.member_count += 1;
+        Ok(())
+    }
+
+    pub fn remove_member(&mut self, name: &str) -> bool {
+        let count = self.member_count.min(MAX_BRIDGE_MEMBERS);
+        let Some(index) = (0..count).find(|&i| self.member(i) == Some(name)) else {
+            return false;
+        };
+        self.members.copy_within(index + 1..count, index);
+        self.member_lens.copy_within(index + 1..count, index);
+        self.members[count - 1] = [0u8; NAME_CAPACITY];
+        self.member_lens[count - 1] = 0;
+        self.member_count = count - 1;
+        true
+    }
+}
+
+impl Default for BridgeDomainStanza {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
 enum EndpointDisplay {
     V4(Ipv4Addr),
     V6(Ipv6Addr),
@@ -245,6 +328,7 @@ pub struct JunosConfig {
     pub static_routes_v4_len: usize,
     pub static_routes_v6: [StaticRouteV6; MAX_JUNOS_STATIC_V6],
     pub static_routes_v6_len: usize,
+    pub bridge_domains: [BridgeDomainStanza; MAX_JUNOS_BRIDGE_DOMAINS],
 }
 
 impl JunosConfig {
@@ -259,6 +343,7 @@ impl JunosConfig {
             static_routes_v4_len: 0,
             static_routes_v6: [EMPTY_STATIC_V6; MAX_JUNOS_STATIC_V6],
             static_routes_v6_len: 0,
+            bridge_domains: [BridgeDomainStanza::EMPTY; MAX_JUNOS_BRIDGE_DOMAINS],
         }
     }
 
@@ -280,6 +365,12 @@ impl JunosConfig {
         self.tunnels
             .iter()
             .find(|tunnel| tunnel.valid && tunnel.name() == name)
+    }
+
+    pub fn find_bridge_domain(&self, name: &str) -> Option<&BridgeDomainStanza> {
+        self.bridge_domains
+            .iter()
+            .find(|bd| bd.valid && bd.name() == name)
     }
 
     /// Validate all configured stanzas and fixed-table capacities.
@@ -382,6 +473,35 @@ impl JunosConfig {
                 return Err("invalid IPv6 route prefix");
             }
         }
+
+        for (i, bd) in self.bridge_domains.iter().enumerate() {
+            if !bd.valid {
+                continue;
+            }
+            if bd.name_len == 0 || bd.name_len > NAME_CAPACITY {
+                return Err("invalid bridge domain name");
+            }
+            if core::str::from_utf8(&bd.name[..bd.name_len]).is_err() {
+                return Err("invalid bridge domain name");
+            }
+            for other in self.bridge_domains.iter().skip(i + 1) {
+                if other.valid && other.name() == bd.name() {
+                    return Err("duplicate bridge domain name");
+                }
+            }
+            if bd.member_count > MAX_BRIDGE_MEMBERS {
+                return Err("bridge domain member table overflow");
+            }
+            for index in 0..bd.member_count {
+                let len = bd.member_lens[index];
+                if len == 0 || len > NAME_CAPACITY {
+                    return Err("invalid bridge domain member name");
+                }
+                if core::str::from_utf8(&bd.members[index][..len]).is_err() {
+                    return Err("invalid bridge domain member name");
+                }
+            }
+        }
         Ok(())
     }
 
@@ -443,6 +563,22 @@ impl JunosConfig {
                     writeln!(out, "            }}")?;
                 }
                 writeln!(out, "        }}")?;
+                writeln!(out, "    }}")?;
+            }
+            writeln!(out, "}}")?;
+        }
+
+        let has_bridge_domains = self.bridge_domains.iter().any(|bd| bd.valid);
+        if has_bridge_domains {
+            writeln!(out, "bridge-domains {{")?;
+            for bd in self.bridge_domains.iter().filter(|bd| bd.valid) {
+                writeln!(out, "    {} {{", bd.name())?;
+                let count = bd.member_count.min(MAX_BRIDGE_MEMBERS);
+                for index in 0..count {
+                    if let Some(member) = bd.member(index) {
+                        writeln!(out, "        interface {};", member)?;
+                    }
+                }
                 writeln!(out, "    }}")?;
             }
             writeln!(out, "}}")?;
@@ -552,6 +688,19 @@ impl JunosConfig {
                 "set routing-options rib inet6.0 static route {} next-hop {} metric {}",
                 cidr, next_hop, metric
             )?;
+        }
+        for bd in self.bridge_domains.iter().filter(|bd| bd.valid) {
+            let count = bd.member_count.min(MAX_BRIDGE_MEMBERS);
+            for index in 0..count {
+                if let Some(member) = bd.member(index) {
+                    writeln!(
+                        out,
+                        "set bridge-domains {} interface {}",
+                        bd.name(),
+                        member
+                    )?;
+                }
+            }
         }
         writeln!(
             out,
@@ -747,6 +896,40 @@ impl JunosConfig {
                     "+ set routing-options rib inet6.0 static route {} next-hop {} metric {}",
                     new.0, new.1, new.3
                 )?;
+            }
+        }
+
+        // Bridge domains.
+        for old in self.bridge_domains.iter().filter(|bd| bd.valid) {
+            let new = candidate.find_bridge_domain(old.name());
+            let count = old.member_count.min(MAX_BRIDGE_MEMBERS);
+            for index in 0..count {
+                if let Some(member) = old.member(index) {
+                    if !new.map(|bd| bd.has_member(member)).unwrap_or(false) {
+                        writeln!(
+                            out,
+                            "- set bridge-domains {} interface {}",
+                            old.name(),
+                            member
+                        )?;
+                    }
+                }
+            }
+        }
+        for new in candidate.bridge_domains.iter().filter(|bd| bd.valid) {
+            let old = self.find_bridge_domain(new.name());
+            let count = new.member_count.min(MAX_BRIDGE_MEMBERS);
+            for index in 0..count {
+                if let Some(member) = new.member(index) {
+                    if !old.map(|bd| bd.has_member(member)).unwrap_or(false) {
+                        writeln!(
+                            out,
+                            "+ set bridge-domains {} interface {}",
+                            new.name(),
+                            member
+                        )?;
+                    }
+                }
             }
         }
         Ok(())
@@ -1612,6 +1795,36 @@ fn apply_set(cfg: &mut JunosConfig, tokens: &[&str]) -> Result<(), &'static str>
     if tokens.is_empty() {
         return Err("empty set path");
     }
+    if tokens[0].eq_ignore_ascii_case("bridge-domains") {
+        if tokens.len() == 4 && tokens[2].eq_ignore_ascii_case("interface") {
+            let bd_name = tokens[1];
+            let member = tokens[3];
+            if let Some(index) = cfg
+                .bridge_domains
+                .iter()
+                .position(|bd| bd.valid && bd.name() == bd_name)
+            {
+                cfg.bridge_domains[index].add_member(member)?;
+                return Ok(());
+            }
+            if bd_name.is_empty() || bd_name.len() > NAME_CAPACITY {
+                return Err("invalid bridge domain name");
+            }
+            let Some(index) = cfg.bridge_domains.iter().position(|bd| !bd.valid) else {
+                return Err("bridge domain table full");
+            };
+            let mut bd = BridgeDomainStanza::EMPTY;
+            if !bd.set_name(bd_name) {
+                return Err("invalid bridge domain name");
+            }
+            bd.add_member(member)?;
+            bd.valid = true;
+            cfg.bridge_domains[index] = bd;
+            return Ok(());
+        }
+        return Err("unsupported bridge-domains configuration");
+    }
+
     if tokens[0].eq_ignore_ascii_case("system") {
         if tokens.len() == 3 && tokens[1].eq_ignore_ascii_case("host-name") {
             if !cfg.set_host_name(tokens[2]) {
@@ -1938,6 +2151,36 @@ fn apply_delete(cfg: &mut JunosConfig, tokens: &[&str]) -> Result<(), &'static s
     if tokens.is_empty() {
         return Err("empty delete path");
     }
+    if tokens[0].eq_ignore_ascii_case("bridge-domains") {
+        if tokens.len() == 2 {
+            let Some(index) = cfg
+                .bridge_domains
+                .iter()
+                .position(|bd| bd.valid && bd.name() == tokens[1])
+            else {
+                return Err("bridge domain not found");
+            };
+            cfg.bridge_domains[index] = BridgeDomainStanza::EMPTY;
+            return Ok(());
+        }
+        if tokens.len() == 4 && tokens[2].eq_ignore_ascii_case("interface") {
+            let Some(index) = cfg
+                .bridge_domains
+                .iter()
+                .position(|bd| bd.valid && bd.name() == tokens[1])
+            else {
+                return Err("bridge domain not found");
+            };
+            if !cfg.bridge_domains[index].remove_member(tokens[3]) {
+                return Err("bridge domain member not found");
+            }
+            if cfg.bridge_domains[index].member_count == 0 {
+                cfg.bridge_domains[index] = BridgeDomainStanza::EMPTY;
+            }
+            return Ok(());
+        }
+        return Err("unsupported bridge-domains delete");
+    }
     if tokens[0].eq_ignore_ascii_case("system") {
         if tokens.len() >= 2 && tokens[1].eq_ignore_ascii_case("host-name") {
             cfg.set_host_name(DEFAULT_HOST_NAME);
@@ -2243,6 +2486,31 @@ fn write_config_path_help(verb: &str, path: &[&str], out: &mut ShellOutput) {
         write_help_line(out, "interfaces", "Network interfaces and tunnels");
         write_help_line(out, "routing-options", "Static routing tables (IPv4/IPv6)");
         write_help_line(out, "security", "Security flow and TCP MSS clamping");
+        write_help_line(out, "bridge-domains", "L2 bridge domain configuration");
+        return;
+    }
+    if path_eq(path, 0, "bridge-domains") {
+        if path.len() == 1 {
+            write_help_line(out, "<name>", "Bridge domain name (e.g. br0)");
+            return;
+        }
+        if path.len() == 2 {
+            write_help_line(
+                out,
+                "interface <ifname>",
+                "Add interface or tunnel to bridge domain (e.g. eth0, eth1, etherip0)",
+            );
+            return;
+        }
+        if path.len() == 3 && path_eq(path, 2, "interface") {
+            write_help_line(
+                out,
+                "<ifname>",
+                "Interface or tunnel name (e.g. eth0, eth1, etherip0)",
+            );
+            return;
+        }
+        let _ = writeln!(out, "No further completions for '{}' at this path.", verb);
         return;
     }
     if path_eq(path, 0, "system") && path.len() == 1 {
@@ -3815,5 +4083,144 @@ mod tests {
         out.clear();
         ss3.feed_bytes(b"how status\x1bOHs\x1bOF\r", &mut ctrl, &mut out);
         assert!(out.as_str().contains("Online cores: 4"), "output: {}", out.as_str());
+    }
+
+    fn bridge_config() -> JunosConfig {
+        let mut cfg = JunosConfig::new();
+        assert!(cfg.set_host_name("edge"));
+        apply_set(
+            &mut cfg,
+            &["bridge-domains", "br0", "interface", "eth0"],
+        )
+        .unwrap();
+        apply_set(
+            &mut cfg,
+            &["bridge-domains", "br0", "interface", "eth1"],
+        )
+        .unwrap();
+        apply_set(
+            &mut cfg,
+            &["bridge-domains", "br0", "interface", "etherip0"],
+        )
+        .unwrap();
+        cfg
+    }
+
+    #[test]
+    fn bridge_domains_set_delete_and_validation() {
+        let mut cfg = bridge_config();
+        let bd = cfg.find_bridge_domain("br0").unwrap();
+        assert_eq!(bd.member_count, 3);
+        assert!(bd.has_member("eth0"));
+        assert_eq!(bd.member(1), Some("eth1"));
+        assert!(cfg.validate().is_ok());
+
+        // Duplicate member is deduplicated.
+        apply_set(&mut cfg, &["bridge-domains", "br0", "interface", "eth0"]).unwrap();
+        assert_eq!(cfg.find_bridge_domain("br0").unwrap().member_count, 3);
+
+        // Member removal keeps the bridge domain while members remain.
+        apply_delete(
+            &mut cfg,
+            &["bridge-domains", "br0", "interface", "eth1"],
+        )
+        .unwrap();
+        let bd = cfg.find_bridge_domain("br0").unwrap();
+        assert_eq!(bd.member_count, 2);
+        assert!(!bd.has_member("eth1"));
+
+        // Removing the last member clears the bridge domain entry.
+        apply_delete(
+            &mut cfg,
+            &["bridge-domains", "br0", "interface", "eth0"],
+        )
+        .unwrap();
+        apply_delete(
+            &mut cfg,
+            &["bridge-domains", "br0", "interface", "etherip0"],
+        )
+        .unwrap();
+        assert!(cfg.find_bridge_domain("br0").is_none());
+
+        // Whole bridge domain deletion.
+        apply_set(&mut cfg, &["bridge-domains", "br1", "interface", "eth2"]).unwrap();
+        apply_delete(&mut cfg, &["bridge-domains", "br1"]).unwrap();
+        assert!(cfg.find_bridge_domain("br1").is_none());
+
+        // Duplicate bridge domain names fail validation.
+        let mut dup = JunosConfig::new();
+        assert!(dup.set_host_name("edge"));
+        for (i, slot) in dup.bridge_domains.iter_mut().take(2).enumerate() {
+            let mut bd = BridgeDomainStanza::EMPTY;
+            assert!(bd.set_name("br0"));
+            assert!(bd.add_member(if i == 0 { "eth0" } else { "eth1" }).is_ok());
+            bd.valid = true;
+            *slot = bd;
+        }
+        assert_eq!(dup.validate(), Err("duplicate bridge domain name"));
+    }
+
+    #[test]
+    fn bridge_domains_hierarchical_set_and_diff() {
+        let cfg = bridge_config();
+
+        let mut hierarchical = String::new();
+        cfg.write_hierarchical(&mut hierarchical).unwrap();
+        assert!(hierarchical.contains("bridge-domains {"));
+        assert!(hierarchical.contains("    br0 {"));
+        assert!(hierarchical.contains("        interface eth0;"));
+        assert!(hierarchical.contains("        interface eth1;"));
+        assert!(hierarchical.contains("        interface etherip0;"));
+
+        let mut set_text = String::new();
+        cfg.write_set(&mut set_text).unwrap();
+        assert!(set_text.contains("set bridge-domains br0 interface eth0"));
+        assert!(set_text.contains("set bridge-domains br0 interface eth1"));
+        assert!(set_text.contains("set bridge-domains br0 interface etherip0"));
+
+        let mut candidate = cfg;
+        apply_delete(
+            &mut candidate,
+            &["bridge-domains", "br0", "interface", "eth1"],
+        )
+        .unwrap();
+        apply_set(
+            &mut candidate,
+            &["bridge-domains", "br0", "interface", "eth2"],
+        )
+        .unwrap();
+        let mut diff = String::new();
+        cfg.write_diff(&candidate, &mut diff).unwrap();
+        assert!(diff.contains("- set bridge-domains br0 interface eth1"));
+        assert!(diff.contains("+ set bridge-domains br0 interface eth2"));
+        assert!(!diff.contains("set bridge-domains br0 interface eth0"));
+    }
+
+    #[test]
+    fn bridge_domains_context_help() {
+        let mut shell = JunosShell::new(true);
+        let mut ctrl = MockControl::new();
+        let mut out = ShellOutput::new();
+        run(&mut shell, "configure", &mut ctrl, &mut out);
+
+        out.clear();
+        run(&mut shell, "set bridge-domains ?", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("<name>"));
+        assert!(out.as_str().contains("Bridge domain name (e.g. br0)"));
+
+        out.clear();
+        run(&mut shell, "set bridge-domains br0 ?", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("interface <ifname>"));
+        assert!(out.as_str().contains("Add interface or tunnel to bridge domain"));
+
+        out.clear();
+        run(&mut shell, "set bridge-domains br0 interface ?", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("<ifname>"));
+        assert!(out.as_str().contains("Interface or tunnel name"));
+
+        out.clear();
+        run(&mut shell, "set ?", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("bridge-domains"));
+        assert!(out.as_str().contains("L2 bridge domain configuration"));
     }
 }
