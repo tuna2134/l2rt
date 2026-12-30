@@ -72,10 +72,10 @@ fi
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/l2rt-iso.XXXXXX")"
 trap 'rm -rf "$WORK_DIR"' EXIT
 
-# Create FAT16 UEFI System Partition image (8 MiB)
+# Create FAT16 UEFI System Partition image (16 MiB)
 ESP_IMG="$WORK_DIR/efiboot.img"
-echo "[build-iso] Creating FAT16 ESP image (8 MiB)"
-dd if=/dev/zero of="$ESP_IMG" bs=1M count=8 status=none
+echo "[build-iso] Creating FAT16 ESP image (16 MiB)"
+dd if=/dev/zero of="$ESP_IMG" bs=1M count=16 status=none
 mkfs.vfat -F 16 -n L2RT_ESP "$ESP_IMG" >/dev/null
 mmd -i "$ESP_IMG" ::/EFI
 mmd -i "$ESP_IMG" ::/EFI/BOOT
@@ -151,7 +151,6 @@ xorriso -as mkisofs \
   -V "L2RT_OS" \
   -o "$ISO_OUT" \
   -r -J \
-  -eltorito-alt-boot \
   -e efiboot.img \
   -no-emul-boot \
   -isohybrid-gpt-basdat \

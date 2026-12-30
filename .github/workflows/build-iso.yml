@@ -85,6 +85,11 @@ jobs:
           SERIAL_LOG="dist/selftest-serial.log"
           rm -f "$SERIAL_LOG"
 
+          # Temporary 1 MiB raw disk for VirtIO-Blk persistent config test
+          CONFIG_IMG="dist/ci-config.img"
+          rm -f "$CONFIG_IMG"
+          dd if=/dev/zero of="$CONFIG_IMG" bs=1M count=1 status=none
+
           set +e
           timeout 90s qemu-system-x86_64 \
             -machine q35 \
@@ -93,6 +98,8 @@ jobs:
             -m 256M \
             -bios "$OVMF" \
             -cdrom dist/l2rt-os-selftest.iso \
+            -drive file="$CONFIG_IMG",format=raw,if=none,id=cfg0 \
+            -device virtio-blk-pci,drive=cfg0,disable-modern=on \
             -netdev user,id=wan0 \
             -device virtio-net-pci,netdev=wan0,mac=52:54:00:12:34:01,disable-modern=on \
             -netdev user,id=lan0 \
@@ -103,6 +110,8 @@ jobs:
             -device isa-debug-exit,iobase=0xf4,iosize=0x04
           STATUS=$?
           set -e
+
+          rm -f "$CONFIG_IMG"
 
           echo "QEMU exit status: $STATUS"
           if [ -f "$SERIAL_LOG" ]; then
