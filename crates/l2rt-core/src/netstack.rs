@@ -61,9 +61,35 @@ impl<const N: usize> PacketQueue<N> {
         if self.len >= N {
             return false;
         }
-        self.entries[self.tail] = packet;
+        // Only the active `len` bytes of the packet are meaningful; avoid
+        // copying the unused 2 KiB tail of the fixed-size buffer.
+        self.entries[self.tail].copy_from_packet(&packet);
         self.tail = (self.tail + 1) % N;
         self.len += 1;
+        true
+    }
+
+    #[inline]
+    fn push_slice(&mut self, bytes: &[u8]) -> bool {
+        if self.len >= N || bytes.len() > MAX_PACKET_SIZE {
+            return false;
+        }
+        if self.entries[self.tail].set_from_slice(bytes).is_err() {
+            return false;
+        }
+        self.tail = (self.tail + 1) % N;
+        self.len += 1;
+        true
+    }
+
+    #[inline]
+    fn pop_into(&mut self, out: &mut PacketBuf) -> bool {
+        if self.len == 0 {
+            return false;
+        }
+        out.copy_from_packet(&self.entries[self.head]);
+        self.head = (self.head + 1) % N;
+        self.len -= 1;
         true
     }
 
@@ -109,10 +135,7 @@ impl RingPhyDevice {
         if frame.is_empty() || frame.len() > MAX_PACKET_SIZE {
             return false;
         }
-        let Ok(packet) = PacketBuf::from_slice(frame) else {
-            return false;
-        };
-        self.rx.push(packet)
+        self.rx.push_slice(frame)
     }
 
     /// Enqueue an outgoing Ethernet frame.
@@ -120,15 +143,18 @@ impl RingPhyDevice {
         if frame.is_empty() || frame.len() > MAX_PACKET_SIZE {
             return false;
         }
-        let Ok(packet) = PacketBuf::from_slice(frame) else {
-            return false;
-        };
-        self.tx.push(packet)
+        self.tx.push_slice(frame)
     }
 
     /// Dequeue the next outgoing Ethernet frame.
     pub fn pop_tx(&mut self) -> Option<PacketBuf> {
         self.tx.pop()
+    }
+
+    /// Dequeue the next outgoing Ethernet frame into `out`, copying only its
+    /// active bytes.
+    fn pop_tx_into(&mut self, out: &mut PacketBuf) -> bool {
+        self.tx.pop_into(out)
     }
 
     /// Number of frames queued for ingress.
@@ -598,6 +624,12 @@ impl<'a> ManagementStack<'a> {
         self.device.pop_tx()
     }
 
+    /// Pop the next Ethernet frame into `out`, replacing it with only the
+    /// frame's active bytes. Returns `false` if no frame is queued.
+    pub fn pop_tx_frame_into(&mut self, out: &mut PacketBuf) -> bool {
+        self.device.pop_tx_into(out)
+    }
+
     /// Poll the interface and sockets. Returns true if any work/state changed.
     pub fn poll(&mut self, now_ms: i64) -> bool {
         let before_rx = self.device.rx_len();
@@ -865,7 +897,8 @@ impl<'a> ManagementStack<'a> {
         if self.link_local == self.assigned_v6 {
             return;
         }
-        let mut reply = [0u8; MAX_PACKET_SIZE];
+        // A proxied neighbor advertisement is always exactly 14 + 40 + 32 bytes.
+        let mut reply = [0u8; 86];
         if let Some(len) =
             build_ndp_na(frame, self.config.mac.0, self.link_local, &mut reply)
         {
@@ -971,32 +1004,12 @@ struct EchoInfo {
     icmp_len: usize,
 }
 
-impl EchoInfo {
-    const EMPTY: Self = Self {
-        is_ipv6: false,
-        eth_src: [0; 6],
-        src_v4: [0; 4],
-        dst_v4: [0; 4],
-        src_v6: [0; 16],
-        dst_v6: [0; 16],
-        msg_type: 0,
-        ident: 0,
-        seq: 0,
-        ip_header_len: 0,
-        icmp_offset: 0,
-        icmp_len: 0,
-    };
-}
-
 fn parse_echo_frame(frame: &[u8]) -> Option<EchoInfo> {
     if frame.len() < 14 {
         return None;
     }
     let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
-    let mut eth_src = [0u8; 6];
-    eth_src.copy_from_slice(&frame[6..12]);
-    let mut info = EchoInfo::EMPTY;
-    info.eth_src = eth_src;
+    let eth_src: [u8; 6] = frame[6..12].try_into().ok()?;
 
     match ethertype {
         0x0800 => {
@@ -1021,16 +1034,20 @@ fn parse_echo_frame(frame: &[u8]) -> Option<EchoInfo> {
             if (msg_type != 0 && msg_type != 8) || icmp[1] != 0 {
                 return None;
             }
-            info.is_ipv6 = false;
-            info.src_v4.copy_from_slice(&ip[12..16]);
-            info.dst_v4.copy_from_slice(&ip[16..20]);
-            info.msg_type = msg_type;
-            info.ident = u16::from_be_bytes([icmp[4], icmp[5]]);
-            info.seq = u16::from_be_bytes([icmp[6], icmp[7]]);
-            info.ip_header_len = ihl;
-            info.icmp_offset = 14 + ihl;
-            info.icmp_len = icmp.len();
-            Some(info)
+            Some(EchoInfo {
+                is_ipv6: false,
+                eth_src,
+                src_v4: ip[12..16].try_into().ok()?,
+                dst_v4: ip[16..20].try_into().ok()?,
+                src_v6: [0; 16],
+                dst_v6: [0; 16],
+                msg_type,
+                ident: u16::from_be_bytes([icmp[4], icmp[5]]),
+                seq: u16::from_be_bytes([icmp[6], icmp[7]]),
+                ip_header_len: ihl,
+                icmp_offset: 14 + ihl,
+                icmp_len: icmp.len(),
+            })
         }
         0x86DD => {
             if frame.len() < 14 + 40 + 8 {
@@ -1053,16 +1070,20 @@ fn parse_echo_frame(frame: &[u8]) -> Option<EchoInfo> {
             if (msg_type != 128 && msg_type != 129) || icmp[1] != 0 {
                 return None;
             }
-            info.is_ipv6 = true;
-            info.src_v6.copy_from_slice(&ip[8..24]);
-            info.dst_v6.copy_from_slice(&ip[24..40]);
-            info.msg_type = msg_type;
-            info.ident = u16::from_be_bytes([icmp[4], icmp[5]]);
-            info.seq = u16::from_be_bytes([icmp[6], icmp[7]]);
-            info.ip_header_len = 40;
-            info.icmp_offset = 14 + 40;
-            info.icmp_len = icmp.len();
-            Some(info)
+            Some(EchoInfo {
+                is_ipv6: true,
+                eth_src,
+                src_v4: [0; 4],
+                dst_v4: [0; 4],
+                src_v6: ip[8..24].try_into().ok()?,
+                dst_v6: ip[24..40].try_into().ok()?,
+                msg_type,
+                ident: u16::from_be_bytes([icmp[4], icmp[5]]),
+                seq: u16::from_be_bytes([icmp[6], icmp[7]]),
+                ip_header_len: 40,
+                icmp_offset: 14 + 40,
+                icmp_len: icmp.len(),
+            })
         }
         _ => None,
     }

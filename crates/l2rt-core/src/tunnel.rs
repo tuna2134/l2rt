@@ -54,6 +54,14 @@ pub trait L2TunnelCodec {
     /// Encapsulate an inner Ethernet frame into an outer Ethernet packet.
     fn encapsulate(&self, inner_eth_frame: &[u8]) -> Result<PacketBuf, RouterError>;
 
+    /// Encapsulate an inner Ethernet frame directly into `out`.
+    #[inline]
+    fn encapsulate_into(&self, inner_eth_frame: &[u8], out: &mut PacketBuf) -> Result<(), RouterError> {
+        let pkt = self.encapsulate(inner_eth_frame)?;
+        out.copy_from_packet(&pkt);
+        Ok(())
+    }
+
     /// Decapsulate an outer Ethernet frame, returning the inner Ethernet frame.
     fn decapsulate_eth<'a>(
         &self,
@@ -68,65 +76,76 @@ pub trait L2TunnelCodec {
 }
 
 impl L2TunnelCodec for EtherIpTunnelConfig {
+    #[inline]
     fn kind(&self) -> TunnelKind {
         TunnelKind::EtherIpV6
     }
 
+    #[inline]
     fn overhead_bytes(&self) -> usize {
         ETH_HEADER_LEN + IPV6_HEADER_LEN + ETHERIP_HEADER_LEN
     }
 
+    #[inline]
     fn encapsulates_ipv6(&self) -> bool {
         true
     }
 
+    #[inline]
     fn encapsulate(&self, inner_eth_frame: &[u8]) -> Result<PacketBuf, RouterError> {
         etherip::encapsulate_ipv6(inner_eth_frame, self)
     }
 
+    #[inline]
+    fn encapsulate_into(&self, inner_eth_frame: &[u8], out: &mut PacketBuf) -> Result<(), RouterError> {
+        etherip::encapsulate_ipv6_into(inner_eth_frame, self, out)
+    }
+
+    #[inline]
     fn decapsulate_eth<'a>(
         &self,
         outer_eth_frame: &'a [u8],
     ) -> Result<&'a [u8], RouterError> {
-        // Accept either endpoint orientation of the (local, remote) address pair.
-        match etherip::decapsulate_ipv6(
-            outer_eth_frame,
-            Some(self.remote_ipv6),
-            Some(self.local_ipv6),
-        ) {
-            Ok(decap) => Ok(decap.inner_frame),
-            Err(RouterError::AddressMismatch) => etherip::decapsulate_ipv6(
-                outer_eth_frame,
-                Some(self.local_ipv6),
-                Some(self.remote_ipv6),
-            )
-            .map(|decap| decap.inner_frame),
-            Err(err) => Err(err),
-        }
+        // Accept either endpoint orientation of the (local, remote) address pair,
+        // choosing up front to avoid parsing twice on the common path.
+        let ipv6_off = ETH_HEADER_LEN;
+        let (expected_local, expected_remote) =
+            if outer_eth_frame.len() >= ipv6_off + IPV6_HEADER_LEN
+                && outer_eth_frame[ipv6_off + 24..ipv6_off + 40] == self.remote_ipv6.0[..]
+                && outer_eth_frame[ipv6_off + 8..ipv6_off + 24] == self.local_ipv6.0[..]
+            {
+                (self.remote_ipv6, self.local_ipv6)
+            } else {
+                (self.local_ipv6, self.remote_ipv6)
+            };
+        etherip::decapsulate_ipv6(outer_eth_frame, Some(expected_local), Some(expected_remote))
+            .map(|decap| decap.inner_frame)
     }
 
+    #[inline]
     fn decapsulate_ipv6_payload<'a>(
         &self,
         ipv6_packet: &'a [u8],
     ) -> Result<&'a [u8], RouterError> {
-        match etherip::decapsulate_ipv6_packet(
+        let (expected_local, expected_remote) = if ipv6_packet.len() >= IPV6_HEADER_LEN
+            && ipv6_packet[24..40] == self.remote_ipv6.0[..]
+            && ipv6_packet[8..24] == self.local_ipv6.0[..]
+        {
+            (self.remote_ipv6, self.local_ipv6)
+        } else {
+            (self.local_ipv6, self.remote_ipv6)
+        };
+        etherip::decapsulate_ipv6_packet(
             ipv6_packet,
-            Some(self.remote_ipv6),
-            Some(self.local_ipv6),
-        ) {
-            Ok(decap) => Ok(decap.inner_frame),
-            Err(RouterError::AddressMismatch) => etherip::decapsulate_ipv6_packet(
-                ipv6_packet,
-                Some(self.local_ipv6),
-                Some(self.remote_ipv6),
-            )
-            .map(|decap| decap.inner_frame),
-            Err(err) => Err(err),
-        }
+            Some(expected_local),
+            Some(expected_remote),
+        )
+        .map(|decap| decap.inner_frame)
     }
 }
 
 impl L2TunnelCodec for VxlanTunnelConfig {
+    #[inline]
     fn kind(&self) -> TunnelKind {
         match self.underlay {
             VxlanUnderlay::Ipv4 { .. } => TunnelKind::VxlanIpv4,
@@ -134,6 +153,7 @@ impl L2TunnelCodec for VxlanTunnelConfig {
         }
     }
 
+    #[inline]
     fn overhead_bytes(&self) -> usize {
         match self.underlay {
             VxlanUnderlay::Ipv4 { .. } => {
@@ -145,14 +165,22 @@ impl L2TunnelCodec for VxlanTunnelConfig {
         }
     }
 
+    #[inline]
     fn encapsulates_ipv6(&self) -> bool {
         matches!(self.underlay, VxlanUnderlay::Ipv6 { .. })
     }
 
+    #[inline]
     fn encapsulate(&self, inner_eth_frame: &[u8]) -> Result<PacketBuf, RouterError> {
         vxlan::encapsulate_vxlan(inner_eth_frame, self)
     }
 
+    #[inline]
+    fn encapsulate_into(&self, inner_eth_frame: &[u8], out: &mut PacketBuf) -> Result<(), RouterError> {
+        vxlan::encapsulate_vxlan_into(inner_eth_frame, self, out)
+    }
+
+    #[inline]
     fn decapsulate_eth<'a>(
         &self,
         outer_eth_frame: &'a [u8],
@@ -160,32 +188,29 @@ impl L2TunnelCodec for VxlanTunnelConfig {
         vxlan::decapsulate_vxlan(outer_eth_frame, Some(self)).map(|decap| decap.inner_frame)
     }
 
+    #[inline]
     fn decapsulate_ipv6_payload<'a>(
         &self,
         ipv6_packet: &'a [u8],
     ) -> Result<&'a [u8], RouterError> {
         match self.underlay {
             VxlanUnderlay::Ipv6 { local, remote } => {
-                match vxlan::decapsulate_vxlan_ipv6_packet(
+                let (expected_local, expected_remote) = if ipv6_packet.len() >= IPV6_HEADER_LEN
+                    && ipv6_packet[24..40] == remote.0[..]
+                    && ipv6_packet[8..24] == local.0[..]
+                {
+                    (remote, local)
+                } else {
+                    (local, remote)
+                };
+                vxlan::decapsulate_vxlan_ipv6_packet(
                     ipv6_packet,
                     Some(self.vni),
                     Some(self.dst_port),
-                    Some(remote),
-                    Some(local),
-                ) {
-                    Ok(decap) => Ok(decap.inner_frame),
-                    Err(RouterError::AddressMismatch) => {
-                        vxlan::decapsulate_vxlan_ipv6_packet(
-                            ipv6_packet,
-                            Some(self.vni),
-                            Some(self.dst_port),
-                            Some(local),
-                            Some(remote),
-                        )
-                        .map(|decap| decap.inner_frame)
-                    }
-                    Err(err) => Err(err),
-                }
+                    Some(expected_local),
+                    Some(expected_remote),
+                )
+                .map(|decap| decap.inner_frame)
             }
             VxlanUnderlay::Ipv4 { .. } => Err(RouterError::InvalidEtherType),
         }
@@ -193,6 +218,7 @@ impl L2TunnelCodec for VxlanTunnelConfig {
 }
 
 impl L2TunnelCodec for TunnelConfig {
+    #[inline]
     fn kind(&self) -> TunnelKind {
         match self {
             TunnelConfig::EtherIpV6(cfg) => cfg.kind(),
@@ -200,6 +226,7 @@ impl L2TunnelCodec for TunnelConfig {
         }
     }
 
+    #[inline]
     fn overhead_bytes(&self) -> usize {
         match self {
             TunnelConfig::EtherIpV6(cfg) => cfg.overhead_bytes(),
@@ -207,6 +234,7 @@ impl L2TunnelCodec for TunnelConfig {
         }
     }
 
+    #[inline]
     fn encapsulates_ipv6(&self) -> bool {
         match self {
             TunnelConfig::EtherIpV6(cfg) => cfg.encapsulates_ipv6(),
@@ -214,6 +242,7 @@ impl L2TunnelCodec for TunnelConfig {
         }
     }
 
+    #[inline]
     fn encapsulate(&self, inner_eth_frame: &[u8]) -> Result<PacketBuf, RouterError> {
         match self {
             TunnelConfig::EtherIpV6(cfg) => cfg.encapsulate(inner_eth_frame),
@@ -221,6 +250,15 @@ impl L2TunnelCodec for TunnelConfig {
         }
     }
 
+    #[inline]
+    fn encapsulate_into(&self, inner_eth_frame: &[u8], out: &mut PacketBuf) -> Result<(), RouterError> {
+        match self {
+            TunnelConfig::EtherIpV6(cfg) => cfg.encapsulate_into(inner_eth_frame, out),
+            TunnelConfig::Vxlan(cfg) => cfg.encapsulate_into(inner_eth_frame, out),
+        }
+    }
+
+    #[inline]
     fn decapsulate_eth<'a>(
         &self,
         outer_eth_frame: &'a [u8],
@@ -231,6 +269,7 @@ impl L2TunnelCodec for TunnelConfig {
         }
     }
 
+    #[inline]
     fn decapsulate_ipv6_payload<'a>(
         &self,
         ipv6_packet: &'a [u8],

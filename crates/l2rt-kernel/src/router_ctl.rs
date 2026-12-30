@@ -733,14 +733,15 @@ fn pump_pair(
     tick: u64,
 ) -> bool {
     let mut progress = false;
+    let mut frame = PacketBuf::new();
     for _ in 0..128 {
         let mut changed = false;
         changed |= a.poll(now_ms);
         changed |= b.poll(now_ms);
-        if let Some(frame) = a.pop_tx_frame() {
+        if a.pop_tx_frame_into(&mut frame) {
             changed |= b.push_rx_frame(frame.as_slice(), tick);
         }
-        if let Some(frame) = b.pop_tx_frame() {
+        if b.pop_tx_frame_into(&mut frame) {
             changed |= a.push_rx_frame(frame.as_slice(), tick);
         }
         progress |= changed;
@@ -795,20 +796,20 @@ fn run_bench_worker(
 ) -> WorkerStats {
     let mut ctx = WorkerContext::new(0, shared.config.reassembly_timeout_ticks);
     let tick = router_tick();
+    let mut works = [PacketWork {
+        ingress_port: LAN_PORT,
+        packet: PacketBuf::new(),
+        tick,
+    }; BENCH_BATCH];
+    for work in works.iter_mut() {
+        work.ingress_port = LAN_PORT;
+        work.tick = tick;
+        let _ = work.packet.set_from_slice(frame);
+    }
+    let mut tx_out = [TxPacket::default(); MAX_TX_BATCH];
     let mut remaining = packets;
     while remaining > 0 {
         let batch = remaining.min(BENCH_BATCH);
-        let mut works = [PacketWork {
-            ingress_port: LAN_PORT,
-            packet: PacketBuf::new(),
-            tick,
-        }; BENCH_BATCH];
-        for work in works.iter_mut().take(batch) {
-            work.ingress_port = LAN_PORT;
-            work.tick = tick;
-            work.packet = PacketBuf::from_slice(frame).unwrap_or_else(|_| PacketBuf::new());
-        }
-        let mut tx_out = [TxPacket::default(); MAX_TX_BATCH];
         let _ = ctx.process_batch(shared, &works[..batch], &mut tx_out);
         remaining -= batch;
     }
@@ -1824,6 +1825,7 @@ mod interactive {
         let mut ssh_shell_announced = false;
         let mut tcp_connected = false;
         let mut ssh_authenticated = false;
+        let has_nic = virtio_net::nic_count() > 0;
 
         loop {
             // ---- Serial console -------------------------------------------------
@@ -1858,7 +1860,6 @@ mod interactive {
             let tick_amount = router_tick();
             let millis = now_ms();
             let mut tcp_in_len = 0usize;
-            let has_nic = virtio_net::nic_count() > 0;
 
             MGMT_LIVE.with(|stack| {
                 if has_nic {
@@ -1886,14 +1887,10 @@ mod interactive {
                 if has_nic {
                     loop {
                         let mut tx_count = 0usize;
-                        while tx_count < tx_frames.len() {
-                            match stack.pop_tx_frame() {
-                                Some(packet) => {
-                                    tx_frames[tx_count] = packet;
-                                    tx_count += 1;
-                                }
-                                None => break,
-                            }
+                        while tx_count < tx_frames.len()
+                            && stack.pop_tx_frame_into(&mut tx_frames[tx_count])
+                        {
+                            tx_count += 1;
                         }
                         if tx_count == 0 {
                             break;

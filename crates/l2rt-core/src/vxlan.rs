@@ -204,6 +204,17 @@ pub fn encapsulate_vxlan(
     inner_eth_frame: &[u8],
     cfg: &VxlanTunnelConfig,
 ) -> Result<PacketBuf, RouterError> {
+    let mut buf = PacketBuf::new();
+    encapsulate_vxlan_into(inner_eth_frame, cfg, &mut buf)?;
+    Ok(buf)
+}
+
+/// Encapsulate an inner Ethernet frame directly into `out`.
+pub fn encapsulate_vxlan_into(
+    inner_eth_frame: &[u8],
+    cfg: &VxlanTunnelConfig,
+    out: &mut PacketBuf,
+) -> Result<(), RouterError> {
     if inner_eth_frame.len() < ETH_HEADER_LEN {
         return Err(RouterError::PacketTooShort);
     }
@@ -221,11 +232,7 @@ pub fn encapsulate_vxlan(
         return Err(RouterError::PacketTooLarge);
     }
 
-    let header = VxlanHeader {
-        flags: VXLAN_FLAG_I,
-        vni: cfg.vni,
-    }
-    .encode();
+    let vni = cfg.vni & VXLAN_MAX_VNI;
     let src_port = entropy_src_port(inner_eth_frame);
 
     match cfg.underlay {
@@ -243,8 +250,7 @@ pub fn encapsulate_vxlan(
                 return Err(RouterError::PacketTooLarge);
             }
 
-            let mut buf = PacketBuf::new();
-            let data = &mut buf.data;
+            let data = &mut out.data;
 
             // Outer Ethernet header.
             data[0..6].copy_from_slice(&cfg.remote_mac.0);
@@ -277,19 +283,21 @@ pub fn encapsulate_vxlan(
 
             // VXLAN header.
             let vxlan_off = udp_off + UDP_HEADER_LEN;
-            data[vxlan_off..vxlan_off + VXLAN_HEADER_LEN].copy_from_slice(&header);
+            data[vxlan_off] = VXLAN_FLAG_I;
+            data[vxlan_off + 1..vxlan_off + 4].fill(0);
+            data[vxlan_off + 4] = ((vni >> 16) & 0xFF) as u8;
+            data[vxlan_off + 5] = ((vni >> 8) & 0xFF) as u8;
+            data[vxlan_off + 6] = (vni & 0xFF) as u8;
+            data[vxlan_off + 7] = 0;
 
             // Inner Ethernet frame.
             let inner_off = vxlan_off + VXLAN_HEADER_LEN;
             data[inner_off..inner_off + inner_eth_frame.len()].copy_from_slice(inner_eth_frame);
 
-            buf.len = total_len;
-            Ok(buf)
+            out.len = total_len;
+            Ok(())
         }
         VxlanUnderlay::Ipv6 { local, remote } => {
-            if udp_len > u16::MAX as usize {
-                return Err(RouterError::PacketTooLarge);
-            }
             let total_len = ETH_HEADER_LEN
                 .checked_add(IPV6_HEADER_LEN)
                 .and_then(|n| n.checked_add(udp_len))
@@ -298,8 +306,7 @@ pub fn encapsulate_vxlan(
                 return Err(RouterError::PacketTooLarge);
             }
 
-            let mut buf = PacketBuf::new();
-            let data = &mut buf.data;
+            let data = &mut out.data;
 
             // Outer Ethernet header.
             data[0..6].copy_from_slice(&cfg.remote_mac.0);
@@ -326,7 +333,12 @@ pub fn encapsulate_vxlan(
 
             // VXLAN header.
             let vxlan_off = udp_off + UDP_HEADER_LEN;
-            data[vxlan_off..vxlan_off + VXLAN_HEADER_LEN].copy_from_slice(&header);
+            data[vxlan_off] = VXLAN_FLAG_I;
+            data[vxlan_off + 1..vxlan_off + 4].fill(0);
+            data[vxlan_off + 4] = ((vni >> 16) & 0xFF) as u8;
+            data[vxlan_off + 5] = ((vni >> 8) & 0xFF) as u8;
+            data[vxlan_off + 6] = (vni & 0xFF) as u8;
+            data[vxlan_off + 7] = 0;
 
             // Inner Ethernet frame.
             let inner_off = vxlan_off + VXLAN_HEADER_LEN;
@@ -337,8 +349,8 @@ pub fn encapsulate_vxlan(
                 udp_checksum_ipv6(local, remote, &data[udp_off..udp_off + udp_len]);
             data[udp_off + 6..udp_off + 8].copy_from_slice(&checksum.to_be_bytes());
 
-            buf.len = total_len;
-            Ok(buf)
+            out.len = total_len;
+            Ok(())
         }
     }
 }
@@ -376,17 +388,13 @@ pub fn decapsulate_vxlan_ipv4_packet<'a>(
         return Err(RouterError::PacketTooShort);
     }
 
-    let mut src = [0u8; 4];
-    src.copy_from_slice(&ipv4_packet[12..16]);
-    let mut dst = [0u8; 4];
-    dst.copy_from_slice(&ipv4_packet[16..20]);
     if let Some(local) = expected_local {
-        if dst != local {
+        if ipv4_packet[16..20] != local[..] {
             return Err(RouterError::AddressMismatch);
         }
     }
     if let Some(remote) = expected_remote {
-        if src != remote {
+        if ipv4_packet[12..16] != remote[..] {
             return Err(RouterError::AddressMismatch);
         }
     }
@@ -466,19 +474,13 @@ pub fn decapsulate_vxlan_ipv6_packet<'a>(
         return Err(RouterError::PacketTooShort);
     }
 
-    let mut src_bytes = [0u8; 16];
-    src_bytes.copy_from_slice(&ipv6_packet[8..24]);
-    let src = Ipv6Addr::new(src_bytes);
-    let mut dst_bytes = [0u8; 16];
-    dst_bytes.copy_from_slice(&ipv6_packet[24..40]);
-    let dst = Ipv6Addr::new(dst_bytes);
     if let Some(local) = expected_local {
-        if dst != local {
+        if ipv6_packet[24..40] != local.0[..] {
             return Err(RouterError::AddressMismatch);
         }
     }
     if let Some(remote) = expected_remote {
-        if src != remote {
+        if ipv6_packet[8..24] != remote.0[..] {
             return Err(RouterError::AddressMismatch);
         }
     }
@@ -549,24 +551,23 @@ pub fn decapsulate_vxlan<'a>(
             Some(cfg) => match cfg.underlay {
                 VxlanUnderlay::Ipv4 { local, remote } => {
                     // Tunnel configurations may be written from either endpoint's
-                    // perspective; accept both orientations of the address pair.
-                    match decapsulate_vxlan_ipv4_packet(
+                    // perspective; pick the matching orientation up front so a
+                    // packet from the expected peer only needs one parse.
+                    let (expected_local, expected_remote) = if outer_ip.len() >= IPV4_HEADER_LEN
+                        && outer_ip[16..20] == remote[..]
+                        && outer_ip[12..16] == local[..]
+                    {
+                        (remote, local)
+                    } else {
+                        (local, remote)
+                    };
+                    decapsulate_vxlan_ipv4_packet(
                         outer_ip,
                         Some(cfg.vni),
                         Some(cfg.dst_port),
-                        Some(local),
-                        Some(remote),
-                    ) {
-                        Ok(decap) => Ok(decap),
-                        Err(RouterError::AddressMismatch) => decapsulate_vxlan_ipv4_packet(
-                            outer_ip,
-                            Some(cfg.vni),
-                            Some(cfg.dst_port),
-                            Some(remote),
-                            Some(local),
-                        ),
-                        Err(err) => Err(err),
-                    }
+                        Some(expected_local),
+                        Some(expected_remote),
+                    )
                 }
                 VxlanUnderlay::Ipv6 { .. } => Err(RouterError::InvalidEtherType),
             },
@@ -575,23 +576,21 @@ pub fn decapsulate_vxlan<'a>(
         ETHERTYPE_IPV6 => match cfg {
             Some(cfg) => match cfg.underlay {
                 VxlanUnderlay::Ipv6 { local, remote } => {
-                    match decapsulate_vxlan_ipv6_packet(
+                    let (expected_local, expected_remote) = if outer_ip.len() >= IPV6_HEADER_LEN
+                        && outer_ip[24..40] == remote.0[..]
+                        && outer_ip[8..24] == local.0[..]
+                    {
+                        (remote, local)
+                    } else {
+                        (local, remote)
+                    };
+                    decapsulate_vxlan_ipv6_packet(
                         outer_ip,
                         Some(cfg.vni),
                         Some(cfg.dst_port),
-                        Some(local),
-                        Some(remote),
-                    ) {
-                        Ok(decap) => Ok(decap),
-                        Err(RouterError::AddressMismatch) => decapsulate_vxlan_ipv6_packet(
-                            outer_ip,
-                            Some(cfg.vni),
-                            Some(cfg.dst_port),
-                            Some(remote),
-                            Some(local),
-                        ),
-                        Err(err) => Err(err),
-                    }
+                        Some(expected_local),
+                        Some(expected_remote),
+                    )
                 }
                 VxlanUnderlay::Ipv4 { .. } => Err(RouterError::InvalidEtherType),
             },

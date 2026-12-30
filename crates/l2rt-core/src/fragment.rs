@@ -71,9 +71,9 @@ impl Ipv6FragmentHeader {
     }
 }
 
-/// Fragment an IPv6 packet so that each output fragment is at most `mtu` bytes.
-pub fn fragment_ipv6_packet(
+fn fragment_ipv6_with_prefix(
     ipv6_packet: &[u8],
+    prefix: &[u8],
     mtu: usize,
     identification: u32,
     out: &mut [PacketBuf; MAX_FRAGMENTS_PER_PACKET],
@@ -99,8 +99,16 @@ pub fn fragment_ipv6_packet(
         return Err(RouterError::MtuTooSmall);
     }
 
+    let prefix_len = prefix.len();
     if ipv6_packet.len() <= mtu {
-        out[0] = PacketBuf::from_slice(ipv6_packet)?;
+        let total_len = prefix_len + expected_total;
+        if total_len > MAX_PACKET_SIZE {
+            return Err(RouterError::PacketTooLarge);
+        }
+        let buf = &mut out[0];
+        buf.data[..prefix_len].copy_from_slice(prefix);
+        buf.data[prefix_len..total_len].copy_from_slice(ipv6_packet);
+        buf.len = total_len;
         return Ok(1);
     }
 
@@ -120,15 +128,20 @@ pub fn fragment_ipv6_packet(
         let chunk = &payload[offset..offset + chunk_len];
         let is_last = offset + chunk_len == payload.len();
         let fragment_len = IPV6_HEADER_LEN + IPV6_FRAG_HEADER_LEN + chunk_len;
-        if fragment_len > MAX_PACKET_SIZE {
+        let total_len = prefix_len + fragment_len;
+        if total_len > MAX_PACKET_SIZE {
             return Err(RouterError::PacketTooLarge);
         }
 
-        let mut buf = PacketBuf::new();
-        buf.data[..IPV6_HEADER_LEN].copy_from_slice(&ipv6_packet[..IPV6_HEADER_LEN]);
+        let buf = &mut out[count];
+        buf.data[..prefix_len].copy_from_slice(prefix);
+        let ipv6_off = prefix_len;
+        buf.data[ipv6_off..ipv6_off + IPV6_HEADER_LEN]
+            .copy_from_slice(&ipv6_packet[..IPV6_HEADER_LEN]);
         let fragment_payload_len = (IPV6_FRAG_HEADER_LEN + chunk_len) as u16;
-        buf.data[4..6].copy_from_slice(&fragment_payload_len.to_be_bytes());
-        buf.data[6] = IPPROTO_IPV6_FRAG;
+        buf.data[ipv6_off + 4..ipv6_off + 6]
+            .copy_from_slice(&fragment_payload_len.to_be_bytes());
+        buf.data[ipv6_off + 6] = IPPROTO_IPV6_FRAG;
 
         let frag_header = Ipv6FragmentHeader {
             next_header: original_next_header,
@@ -136,19 +149,28 @@ pub fn fragment_ipv6_packet(
             more_fragments: !is_last,
             identification,
         };
-        let frag_header_offset = IPV6_HEADER_LEN;
+        let frag_header_offset = ipv6_off + IPV6_HEADER_LEN;
         buf.data[frag_header_offset..frag_header_offset + IPV6_FRAG_HEADER_LEN]
             .copy_from_slice(&frag_header.encode());
 
-        let chunk_offset = IPV6_HEADER_LEN + IPV6_FRAG_HEADER_LEN;
+        let chunk_offset = frag_header_offset + IPV6_FRAG_HEADER_LEN;
         buf.data[chunk_offset..chunk_offset + chunk_len].copy_from_slice(chunk);
-        buf.len = fragment_len;
-        out[count] = buf;
+        buf.len = total_len;
         count += 1;
         offset += chunk_len;
     }
 
     Ok(count)
+}
+
+/// Fragment an IPv6 packet so that each output fragment is at most `mtu` bytes.
+pub fn fragment_ipv6_packet(
+    ipv6_packet: &[u8],
+    mtu: usize,
+    identification: u32,
+    out: &mut [PacketBuf; MAX_FRAGMENTS_PER_PACKET],
+) -> Result<usize, RouterError> {
+    fragment_ipv6_with_prefix(ipv6_packet, &[], mtu, identification, out)
 }
 
 /// Fragment an Ethernet/IPv6 frame, preserving the Ethernet header on every fragment.
@@ -166,27 +188,13 @@ pub fn fragment_eth_ipv6_frame(
         return Err(RouterError::InvalidEtherType);
     }
 
-    let count = fragment_ipv6_packet(
+    fragment_ipv6_with_prefix(
         &eth_frame[ETH_HEADER_LEN..],
+        &eth_frame[..ETH_HEADER_LEN],
         mtu,
         identification,
         out,
-    )?;
-
-    for fragment in out.iter().take(count) {
-        if fragment.len + ETH_HEADER_LEN > MAX_PACKET_SIZE {
-            return Err(RouterError::PacketTooLarge);
-        }
-    }
-
-    for fragment in out.iter_mut().take(count) {
-        let len = fragment.len;
-        fragment.data.copy_within(0..len, ETH_HEADER_LEN);
-        fragment.data[..ETH_HEADER_LEN].copy_from_slice(&eth_frame[..ETH_HEADER_LEN]);
-        fragment.len = len + ETH_HEADER_LEN;
-    }
-
-    Ok(count)
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -252,27 +260,60 @@ impl ReassemblyTable {
         session.identification = identification;
         session.original_next_header = 0;
         session.has_first_fragment = false;
-        session.ipv6_header = [0u8; IPV6_HEADER_LEN];
+        // `ipv6_header` is only read once `has_first_fragment` is true, which
+        // only happens after the first fragment writes it. `payload` is only
+        // read after every 8-byte block covering it has been marked received,
+        // which only happens after those bytes have been written.
         session.created_tick = now_tick;
         session.total_len = None;
-        session.payload.fill(0);
         session.received_bitmap = [0u64; 4];
     }
 
     #[inline]
-    fn mark_block(&mut self, session_index: usize, block: usize) {
-        let word = block / 64;
-        let bit = block % 64;
-        if word < 4 {
-            self.sessions[session_index].received_bitmap[word] |= 1u64 << bit;
+    fn mark_blocks(bitmap: &mut [u64; 4], start_block: usize, end_block: usize) {
+        let end_block = end_block.min(255);
+        let start_word = start_block / 64;
+        let end_word = end_block / 64;
+        if start_word > end_word {
+            return;
         }
+        let start_bit = start_block % 64;
+        let end_bit = end_block % 64;
+        let end_mask = if end_bit == 63 {
+            u64::MAX
+        } else {
+            (1u64 << (end_bit + 1)) - 1
+        };
+        if start_word == end_word {
+            bitmap[start_word] |= (u64::MAX << start_bit) & end_mask;
+            return;
+        }
+        bitmap[start_word] |= u64::MAX << start_bit;
+        for word in &mut bitmap[start_word + 1..end_word] {
+            *word = u64::MAX;
+        }
+        bitmap[end_word] |= end_mask;
     }
 
     #[inline]
-    fn is_block_received(&self, session_index: usize, block: usize) -> bool {
-        let word = block / 64;
-        let bit = block % 64;
-        word < 4 && (self.sessions[session_index].received_bitmap[word] & (1u64 << bit)) != 0
+    fn blocks_received(bitmap: &[u64; 4], blocks_needed: usize) -> bool {
+        if blocks_needed > 256 {
+            return false;
+        }
+        let full_words = blocks_needed / 64;
+        for &word in &bitmap[..full_words] {
+            if word != u64::MAX {
+                return false;
+            }
+        }
+        let rem = blocks_needed % 64;
+        if rem != 0 {
+            let mask = (1u64 << rem) - 1;
+            if bitmap[full_words] & mask != mask {
+                return false;
+            }
+        }
+        true
     }
 
     /// Insert an IPv6 fragment (or a complete non-fragmented IPv6 packet).
@@ -284,6 +325,25 @@ impl ReassemblyTable {
         ipv6_packet: &[u8],
         now_tick: u64,
     ) -> Result<Option<PacketBuf>, RouterError> {
+        let mut out = PacketBuf::new();
+        if self.insert_fragment_into(ipv6_packet, now_tick, &mut out)? {
+            Ok(Some(out))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Insert an IPv6 fragment (or a complete non-fragmented IPv6 packet),
+    /// writing any completed packet directly into `out`.
+    ///
+    /// Returns `Ok(true)` once a packet has been written to `out`, or
+    /// `Ok(false)` while more fragments are needed.
+    pub fn insert_fragment_into(
+        &mut self,
+        ipv6_packet: &[u8],
+        now_tick: u64,
+        out: &mut PacketBuf,
+    ) -> Result<bool, RouterError> {
         if ipv6_packet.len() < IPV6_HEADER_LEN {
             return Err(RouterError::PacketTooShort);
         }
@@ -301,7 +361,8 @@ impl ReassemblyTable {
         let ipv6_trimmed = &ipv6_packet[..ipv6_end];
 
         if ipv6_trimmed[6] != IPPROTO_IPV6_FRAG {
-            return Ok(Some(PacketBuf::from_slice(ipv6_trimmed)?));
+            out.set_from_slice(ipv6_trimmed)?;
+            return Ok(true);
         }
 
         if ipv6_payload_len < IPV6_FRAG_HEADER_LEN {
@@ -336,58 +397,59 @@ impl ReassemblyTable {
         dst_bytes.copy_from_slice(&ipv6_packet[24..40]);
         let dst = Ipv6Addr::new(dst_bytes);
 
-        // Drop expired sessions so their slots can be reused below.
-        self.expire(now_tick);
-
+        // Single pass: expire stale sessions, locate a matching active session,
+        // and remember the first slot that is (or becomes) free.
+        let timeout_ticks = self.timeout_ticks;
         let mut session_index = None;
-        for (i, session) in self.sessions.iter().enumerate() {
-            if session.active
-                && session.src == src
-                && session.dst == dst
-                && session.identification == frag_header.identification
-            {
-                session_index = Some(i);
-                break;
+        let mut free_index = None;
+        for (i, session) in self.sessions.iter_mut().enumerate() {
+            if session.active {
+                if Self::is_expired(timeout_ticks, session, now_tick) {
+                    session.active = false;
+                } else if session_index.is_none()
+                    && session.src == src
+                    && session.dst == dst
+                    && session.identification == frag_header.identification
+                {
+                    session_index = Some(i);
+                }
+            }
+            if !session.active && free_index.is_none() {
+                free_index = Some(i);
             }
         }
 
         let session_index = match session_index {
             Some(i) => i,
-            None => {
-                let mut free_index = None;
-                for (i, session) in self.sessions.iter().enumerate() {
-                    if !session.active {
-                        free_index = Some(i);
-                        break;
-                    }
+            None => match free_index {
+                Some(i) => {
+                    Self::initialize_session(
+                        &mut self.sessions[i],
+                        src,
+                        dst,
+                        frag_header.identification,
+                        now_tick,
+                    );
+                    i
                 }
-                match free_index {
-                    Some(i) => {
-                        Self::initialize_session(
-                            &mut self.sessions[i],
-                            src,
-                            dst,
-                            frag_header.identification,
-                            now_tick,
-                        );
-                        i
-                    }
-                    None => return Err(RouterError::FragmentTableFull),
-                }
-            }
+                None => return Err(RouterError::FragmentTableFull),
+            },
         };
 
         {
             let session = &mut self.sessions[session_index];
             session.payload[byte_offset..end].copy_from_slice(fragment_payload);
+            if !frag_header.more_fragments && (end & 7) != 0 {
+                let pad_end = ((end + 7) & !7).min(MAX_REASSEMBLY_PAYLOAD);
+                session.payload[end..pad_end].fill(0);
+            }
         }
 
         if frag_len > 0 {
             let start_block = byte_offset / 8;
             let end_block = (end - 1) / 8;
-            for block in start_block..=end_block {
-                self.mark_block(session_index, block);
-            }
+            let bitmap = &mut self.sessions[session_index].received_bitmap;
+            Self::mark_blocks(bitmap, start_block, end_block);
         }
 
         {
@@ -407,32 +469,30 @@ impl ReassemblyTable {
         let has_first = self.sessions[session_index].has_first_fragment;
         if let (Some(total_len), true) = (total_len, has_first) {
             let blocks_needed = total_len.div_ceil(8);
-            let mut complete = true;
-            for block in 0..blocks_needed {
-                if !self.is_block_received(session_index, block) {
-                    complete = false;
-                    break;
-                }
-            }
+            let complete = Self::blocks_received(
+                &self.sessions[session_index].received_bitmap,
+                blocks_needed,
+            );
 
             if complete {
                 if total_len > MAX_REASSEMBLY_PAYLOAD {
                     return Err(RouterError::PacketTooLarge);
                 }
-                let mut packet = PacketBuf::new();
-                let session = &self.sessions[session_index];
-                packet.data[..IPV6_HEADER_LEN].copy_from_slice(&session.ipv6_header);
-                packet.data[4..6].copy_from_slice(&(total_len as u16).to_be_bytes());
-                packet.data[6] = session.original_next_header;
-                packet.data[IPV6_HEADER_LEN..IPV6_HEADER_LEN + total_len]
-                    .copy_from_slice(&session.payload[..total_len]);
-                packet.len = IPV6_HEADER_LEN + total_len;
+                {
+                    let session = &self.sessions[session_index];
+                    out.data[..IPV6_HEADER_LEN].copy_from_slice(&session.ipv6_header);
+                    out.data[4..6].copy_from_slice(&(total_len as u16).to_be_bytes());
+                    out.data[6] = session.original_next_header;
+                    out.data[IPV6_HEADER_LEN..IPV6_HEADER_LEN + total_len]
+                        .copy_from_slice(&session.payload[..total_len]);
+                    out.len = IPV6_HEADER_LEN + total_len;
+                }
                 self.sessions[session_index].active = false;
-                return Ok(Some(packet));
+                return Ok(true);
             }
         }
 
-        Ok(None)
+        Ok(false)
     }
 
     /// Expire inactive sessions whose age exceeds the configured timeout.
@@ -788,6 +848,34 @@ mod tests {
                 assert!(res.is_none());
             }
         }
+    }
+
+    #[test]
+    fn wordwise_bitmap_edge_cases() {
+        let max_blocks = MAX_REASSEMBLY_PAYLOAD.div_ceil(8);
+        assert_eq!(max_blocks, 251);
+        for blocks_needed in [1usize, 63, 64, 65, 200, max_blocks] {
+            let mut bitmap = [0u64; 4];
+            ReassemblyTable::mark_blocks(&mut bitmap, 0, blocks_needed - 1);
+            assert!(
+                ReassemblyTable::blocks_received(&bitmap, blocks_needed),
+                "blocks_needed={blocks_needed}"
+            );
+            // Clearing the final block must make the check fail.
+            let last_block = blocks_needed - 1;
+            bitmap[last_block / 64] &= !(1u64 << (last_block % 64));
+            assert!(
+                !ReassemblyTable::blocks_received(&bitmap, blocks_needed),
+                "missing last block for blocks_needed={blocks_needed}"
+            );
+        }
+
+        // Partial ranges within one word and crossing word boundaries.
+        let mut bitmap = [0u64; 4];
+        ReassemblyTable::mark_blocks(&mut bitmap, 3, 70);
+        assert_eq!(bitmap[0], u64::MAX << 3);
+        assert_eq!(bitmap[1], (1u64 << 7) - 1);
+        assert_eq!(bitmap[2], 0);
     }
 
     #[test]

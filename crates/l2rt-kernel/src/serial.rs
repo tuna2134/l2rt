@@ -23,6 +23,7 @@ pub fn init() {
     outb(COM1 + 1, 0x00); // Normal operation, interrupts disabled.
 }
 
+#[inline(always)]
 fn write_byte(byte: u8) {
     while (inb(COM1 + 5) & 0x20) == 0 {
         spin_loop();

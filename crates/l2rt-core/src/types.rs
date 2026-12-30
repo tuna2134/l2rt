@@ -145,6 +145,25 @@ impl PacketBuf {
         Ok(buf)
     }
 
+    /// Overwrite this buffer with `src`, copying only `src.len()` bytes without zeroing the tail.
+    #[inline]
+    pub fn set_from_slice(&mut self, src: &[u8]) -> Result<(), RouterError> {
+        if src.len() > MAX_PACKET_SIZE {
+            return Err(RouterError::PacketTooLarge);
+        }
+        self.data[..src.len()].copy_from_slice(src);
+        self.len = src.len();
+        Ok(())
+    }
+
+    /// Copy only the active bytes (`src.len`) from `src` into `self`.
+    #[inline]
+    pub fn copy_from_packet(&mut self, src: &PacketBuf) {
+        let len = src.len.min(MAX_PACKET_SIZE);
+        self.data[..len].copy_from_slice(&src.data[..len]);
+        self.len = len;
+    }
+
     #[inline]
     pub fn as_slice(&self) -> &[u8] {
         &self.data[..self.len]
@@ -172,6 +191,7 @@ impl PacketBuf {
 }
 
 impl Default for PacketBuf {
+    #[inline]
     fn default() -> Self {
         Self::new()
     }

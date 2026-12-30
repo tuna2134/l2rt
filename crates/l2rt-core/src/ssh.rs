@@ -214,9 +214,15 @@ impl<const N: usize> RingBuffer<N> {
 
     fn push(&mut self, data: &[u8]) -> usize {
         let count = data.len().min(self.available());
-        for (i, &byte) in data[..count].iter().enumerate() {
-            let index = (self.head + self.len + i) % N;
-            self.buf[index] = byte;
+        if count == 0 {
+            return 0;
+        }
+        let tail = (self.head + self.len) % N;
+        let first = count.min(N - tail);
+        self.buf[tail..tail + first].copy_from_slice(&data[..first]);
+        let remaining = count - first;
+        if remaining > 0 {
+            self.buf[..remaining].copy_from_slice(&data[first..count]);
         }
         self.len += count;
         count
@@ -224,8 +230,14 @@ impl<const N: usize> RingBuffer<N> {
 
     fn pop(&mut self, out: &mut [u8]) -> usize {
         let count = out.len().min(self.len);
-        for (i, slot) in out[..count].iter_mut().enumerate() {
-            *slot = self.buf[(self.head + i) % N];
+        if count == 0 {
+            return 0;
+        }
+        let first = count.min(N - self.head);
+        out[..first].copy_from_slice(&self.buf[self.head..self.head + first]);
+        let remaining = count - first;
+        if remaining > 0 {
+            out[first..count].copy_from_slice(&self.buf[..remaining]);
         }
         self.head = (self.head + count) % N;
         self.len -= count;
@@ -1068,6 +1080,20 @@ mod tests {
             SshServerSession::new(SshServerConfig::default_config()).unwrap();
         assert!(!replacement.is_closed());
         assert!(MAX_SSH_SESSIONS > 0);
+    }
+
+    #[test]
+    fn ring_buffer_push_pop_wraps() {
+        let mut ring = RingBuffer::<8>::new();
+        let mut out = [0u8; 8];
+        assert_eq!(ring.push(b"abcdef"), 6);
+        assert_eq!(ring.pop(&mut out[..4]), 4);
+        assert_eq!(&out[..4], b"abcd");
+        assert_eq!(ring.push(b"ghijkl"), 6);
+        assert_eq!(ring.available(), 0);
+        assert_eq!(ring.pop(&mut out), 8);
+        assert_eq!(&out, b"efghijkl");
+        assert_eq!(ring.pop(&mut out), 0);
     }
 
     #[test]

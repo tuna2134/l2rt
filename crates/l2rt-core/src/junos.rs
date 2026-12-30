@@ -799,6 +799,7 @@ impl JunosShell {
         ctrl: &mut dyn RouterControl,
         out: &mut ShellOutput,
     ) -> ShellAction {
+        let mut line = [0u8; LINE_CAPACITY];
         for &byte in input {
             if byte == b'\n' && self.skip_lf {
                 self.skip_lf = false;
@@ -811,7 +812,6 @@ impl JunosShell {
                     if self.echo {
                         let _ = out.write_str("\r\n");
                     }
-                    let mut line = [0u8; LINE_CAPACITY];
                     let len = self.line_len;
                     line[..len].copy_from_slice(&self.line_buf[..len]);
                     self.line_len = 0;
@@ -1256,34 +1256,23 @@ impl JunosShell {
     fn pop_hierarchy(&mut self) {
         let current = self.hierarchy_str();
         let trimmed = current.trim_end();
-        if let Some(pos) = trimmed.rfind(' ') {
-            let new_len = pos;
-            let mut buf = self.hierarchy;
-            buf[new_len..].fill(0);
-            self.hierarchy = buf;
-            self.hierarchy_len = new_len;
-        } else {
-            self.hierarchy.fill(0);
-            self.hierarchy_len = 0;
-        }
+        let new_len = trimmed.rfind(' ').unwrap_or(0);
+        self.hierarchy[new_len..].fill(0);
+        self.hierarchy_len = new_len;
     }
 
     fn handle_config_set(&mut self, rest: &str, out: &mut ShellOutput) {
-        let mut hbuf = [0u8; HIERARCHY_CAPACITY];
         let hlen = self.hierarchy_len.min(HIERARCHY_CAPACITY);
-        hbuf[..hlen].copy_from_slice(&self.hierarchy[..hlen]);
-        let hstr = core::str::from_utf8(&hbuf[..hlen]).unwrap_or("");
+        let hstr = core::str::from_utf8(&self.hierarchy[..hlen]).unwrap_or("");
 
         let mut tokens: [&str; MAX_TOKENS] = [""; MAX_TOKENS];
-        let mut count = 0usize;
-        for tok in hstr.split_whitespace().chain(rest.split_whitespace()) {
-            if count >= MAX_TOKENS {
-                let _ = writeln!(out, "error: command has too many tokens");
+        let count = match collect_config_tokens(hstr, rest, &mut tokens) {
+            Ok(count) => count,
+            Err(msg) => {
+                let _ = writeln!(out, "{}", msg);
                 return;
             }
-            tokens[count] = tok;
-            count += 1;
-        }
+        };
         if count == 0 {
             let _ = writeln!(out, "Usage: set <path>");
             return;
@@ -1297,21 +1286,17 @@ impl JunosShell {
     }
 
     fn handle_config_delete(&mut self, rest: &str, out: &mut ShellOutput) {
-        let mut hbuf = [0u8; HIERARCHY_CAPACITY];
         let hlen = self.hierarchy_len.min(HIERARCHY_CAPACITY);
-        hbuf[..hlen].copy_from_slice(&self.hierarchy[..hlen]);
-        let hstr = core::str::from_utf8(&hbuf[..hlen]).unwrap_or("");
+        let hstr = core::str::from_utf8(&self.hierarchy[..hlen]).unwrap_or("");
 
         let mut tokens: [&str; MAX_TOKENS] = [""; MAX_TOKENS];
-        let mut count = 0usize;
-        for tok in hstr.split_whitespace().chain(rest.split_whitespace()) {
-            if count >= MAX_TOKENS {
-                let _ = writeln!(out, "error: command has too many tokens");
+        let count = match collect_config_tokens(hstr, rest, &mut tokens) {
+            Ok(count) => count,
+            Err(msg) => {
+                let _ = writeln!(out, "{}", msg);
                 return;
             }
-            tokens[count] = tok;
-            count += 1;
-        }
+        };
         if count == 0 {
             let _ = writeln!(out, "Usage: delete <path>");
             return;
@@ -1362,6 +1347,22 @@ fn collect_remaining<'a, I: Iterator<Item = &'a str>>(
         }
     }
     out
+}
+
+fn collect_config_tokens<'a>(
+    hierarchy: &'a str,
+    rest: &'a str,
+    tokens: &mut [&'a str; MAX_TOKENS],
+) -> Result<usize, &'static str> {
+    let mut count = 0usize;
+    for tok in hierarchy.split_whitespace().chain(rest.split_whitespace()) {
+        if count >= MAX_TOKENS {
+            return Err("error: command has too many tokens");
+        }
+        tokens[count] = tok;
+        count += 1;
+    }
+    Ok(count)
 }
 
 fn token_len(tokens: &[&str]) -> usize {
@@ -1667,20 +1668,20 @@ fn apply_set_tunnel(
             return Err("vxlan local and remote must use same address family");
         }
     }
-    upsert_tunnel(cfg, stanza)
+    upsert_tunnel(cfg, &stanza)
 }
 
-fn upsert_tunnel(cfg: &mut JunosConfig, stanza: TunnelStanza) -> Result<(), &'static str> {
+fn upsert_tunnel(cfg: &mut JunosConfig, stanza: &TunnelStanza) -> Result<(), &'static str> {
     if let Some(index) = cfg
         .tunnels
         .iter()
         .position(|tunnel| tunnel.valid && tunnel.name() == stanza.name())
     {
-        cfg.tunnels[index] = stanza;
+        cfg.tunnels[index] = *stanza;
         return Ok(());
     }
     if let Some(index) = cfg.tunnels.iter().position(|tunnel| !tunnel.valid) {
-        cfg.tunnels[index] = stanza;
+        cfg.tunnels[index] = *stanza;
         return Ok(());
     }
     Err("tunnel table full")
@@ -1848,9 +1849,7 @@ fn delete_static_v4(cfg: &mut JunosConfig, cidr: Ipv4Cidr) -> Result<(), &'stati
     else {
         return Err("IPv4 static route not found");
     };
-    for i in index..len - 1 {
-        cfg.static_routes_v4[i] = cfg.static_routes_v4[i + 1];
-    }
+    cfg.static_routes_v4.copy_within(index + 1..len, index);
     cfg.static_routes_v4[len - 1] = EMPTY_STATIC_V4;
     cfg.static_routes_v4_len -= 1;
     Ok(())
@@ -1864,9 +1863,7 @@ fn delete_static_v6(cfg: &mut JunosConfig, cidr: Ipv6Cidr) -> Result<(), &'stati
     else {
         return Err("IPv6 static route not found");
     };
-    for i in index..len - 1 {
-        cfg.static_routes_v6[i] = cfg.static_routes_v6[i + 1];
-    }
+    cfg.static_routes_v6.copy_within(index + 1..len, index);
     cfg.static_routes_v6[len - 1] = EMPTY_STATIC_V6;
     cfg.static_routes_v6_len -= 1;
     Ok(())

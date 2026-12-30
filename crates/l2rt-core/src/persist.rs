@@ -42,17 +42,31 @@ pub enum PersistError {
     IoError,
 }
 
-/// Compute the standard IEEE 802.3 CRC-32 (polynomial `0xEDB88320`).
-pub fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &byte in data {
-        crc ^= byte as u32;
+const fn make_crc32_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
         let mut bit = 0;
         while bit < 8 {
             let mask = (crc & 1).wrapping_neg();
             crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
             bit += 1;
         }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+}
+
+static CRC32_TABLE: [u32; 256] = make_crc32_table();
+
+/// Compute the standard IEEE 802.3 CRC-32 (polynomial `0xEDB88320`).
+pub fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in data {
+        let index = ((crc ^ byte as u32) & 0xFF) as usize;
+        crc = (crc >> 8) ^ CRC32_TABLE[index];
     }
     !crc
 }
@@ -434,10 +448,40 @@ mod tests {
         config
     }
 
+    fn crc32_bitwise_reference(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &byte in data {
+            crc ^= byte as u32;
+            let mut bit = 0;
+            while bit < 8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+                bit += 1;
+            }
+        }
+        !crc
+    }
+
     #[test]
     fn crc32_known_vector() {
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
         assert_eq!(crc32(b""), 0x0000_0000);
+    }
+
+    #[test]
+    fn crc32_table_matches_bitwise_reference() {
+        let mut data = [0u8; 512];
+        for (i, byte) in data.iter_mut().enumerate() {
+            *byte = (i as u8).wrapping_mul(37).wrapping_add(11);
+        }
+        assert_eq!(crc32(b"123456789"), crc32_bitwise_reference(b"123456789"));
+        assert_eq!(crc32(b""), crc32_bitwise_reference(b""));
+        for len in 0..=data.len() {
+            assert_eq!(
+                crc32(&data[..len]),
+                crc32_bitwise_reference(&data[..len])
+            );
+        }
     }
 
     #[test]

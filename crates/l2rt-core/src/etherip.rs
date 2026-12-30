@@ -88,6 +88,17 @@ pub fn encapsulate_ipv6(
     inner_eth_frame: &[u8],
     cfg: &EtherIpTunnelConfig,
 ) -> Result<PacketBuf, RouterError> {
+    let mut buf = PacketBuf::new();
+    encapsulate_ipv6_into(inner_eth_frame, cfg, &mut buf)?;
+    Ok(buf)
+}
+
+/// Encapsulate an inner Ethernet frame directly into `out`.
+pub fn encapsulate_ipv6_into(
+    inner_eth_frame: &[u8],
+    cfg: &EtherIpTunnelConfig,
+    out: &mut PacketBuf,
+) -> Result<(), RouterError> {
     if inner_eth_frame.len() < ETH_HEADER_LEN {
         return Err(RouterError::PacketTooShort);
     }
@@ -107,8 +118,7 @@ pub fn encapsulate_ipv6(
         return Err(RouterError::PacketTooLarge);
     }
 
-    let mut buf = PacketBuf::new();
-    let data = &mut buf.data;
+    let data = &mut out.data;
 
     // Outer Ethernet header.
     data[0..6].copy_from_slice(&cfg.remote_mac.0);
@@ -127,21 +137,17 @@ pub fn encapsulate_ipv6(
     ipv6[8..24].copy_from_slice(&cfg.local_ipv6.0);
     ipv6[24..40].copy_from_slice(&cfg.remote_ipv6.0);
 
-    // EtherIP header.
+    // EtherIP header (version in the high nibble, reserved bits zero).
     let etherip_offset = ETH_HEADER_LEN + IPV6_HEADER_LEN;
-    let etherip_header = EtherIpHeader {
-        version: ETHERIP_VERSION,
-        reserved: 0,
-    };
-    data[etherip_offset..etherip_offset + ETHERIP_HEADER_LEN]
-        .copy_from_slice(&etherip_header.encode());
+    data[etherip_offset] = ETHERIP_VERSION << 4;
+    data[etherip_offset + 1] = 0;
 
     // Inner Ethernet frame.
     let inner_offset = etherip_offset + ETHERIP_HEADER_LEN;
     data[inner_offset..inner_offset + inner_eth_frame.len()].copy_from_slice(inner_eth_frame);
 
-    buf.len = total_len;
-    Ok(buf)
+    out.len = total_len;
+    Ok(())
 }
 
 /// Decapsulate an IPv6 packet carrying an EtherIP payload.
@@ -175,23 +181,23 @@ pub fn decapsulate_ipv6_packet<'a>(
         return Err(RouterError::PacketTooShort);
     }
 
+    if let Some(local) = expected_local {
+        if ipv6_packet[24..40] != local.0[..] {
+            return Err(RouterError::AddressMismatch);
+        }
+    }
+    if let Some(remote) = expected_remote {
+        if ipv6_packet[8..24] != remote.0[..] {
+            return Err(RouterError::AddressMismatch);
+        }
+    }
+
     let mut src_bytes = [0u8; 16];
     src_bytes.copy_from_slice(&ipv6_packet[8..24]);
     let mut dst_bytes = [0u8; 16];
     dst_bytes.copy_from_slice(&ipv6_packet[24..40]);
     let src_ipv6 = Ipv6Addr::new(src_bytes);
     let dst_ipv6 = Ipv6Addr::new(dst_bytes);
-
-    if let Some(local) = expected_local {
-        if dst_ipv6 != local {
-            return Err(RouterError::AddressMismatch);
-        }
-    }
-    if let Some(remote) = expected_remote {
-        if src_ipv6 != remote {
-            return Err(RouterError::AddressMismatch);
-        }
-    }
 
     let payload = &ipv6_packet[IPV6_HEADER_LEN..packet_end];
     let _header = EtherIpHeader::parse(&payload[..ETHERIP_HEADER_LEN])?;

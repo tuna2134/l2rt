@@ -453,7 +453,14 @@ const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 fn fnv_update(mut hash: u64, bytes: &[u8]) -> u64 {
-    for &byte in bytes {
+    let mut chunks = bytes.chunks_exact(4);
+    for chunk in &mut chunks {
+        hash = (hash ^ chunk[0] as u64).wrapping_mul(FNV_PRIME);
+        hash = (hash ^ chunk[1] as u64).wrapping_mul(FNV_PRIME);
+        hash = (hash ^ chunk[2] as u64).wrapping_mul(FNV_PRIME);
+        hash = (hash ^ chunk[3] as u64).wrapping_mul(FNV_PRIME);
+    }
+    for &byte in chunks.remainder() {
         hash ^= byte as u64;
         hash = hash.wrapping_mul(FNV_PRIME);
     }
@@ -514,13 +521,10 @@ fn process_ipv6_frag_work(
 }
 
 fn process_mss_work(item: &WorkItem, work_buf: &mut PacketBuf) -> Result<u64, ()> {
-    unsafe {
-        core::ptr::copy_nonoverlapping(
-            &item.frame as *const PacketBuf,
-            work_buf as *mut PacketBuf,
-            1,
-        );
-    }
+    let src = item.frame.as_slice();
+    let len = src.len();
+    work_buf.data[..len].copy_from_slice(src);
+    work_buf.len = len;
 
     let changed = mss::clamp_tcp_mss_in_eth_frame(work_buf.as_mut_slice(), 1360).map_err(|_| ())?;
     if !changed {
@@ -623,11 +627,14 @@ fn take_work(core_index: usize) -> bool {
     if queue.count == 0 {
         return false;
     }
-    let src = &queue.items[queue.head] as *const WorkItem;
-    let dst = unsafe { core::ptr::addr_of_mut!((*CORE_SCRATCH[core_index].0.get()).current) };
-    unsafe {
-        core::ptr::copy_nonoverlapping(src, dst, 1);
-    }
+    let src = &queue.items[queue.head];
+    let dst = unsafe {
+        &mut *core::ptr::addr_of_mut!((*CORE_SCRATCH[core_index].0.get()).current)
+    };
+    dst.kind = src.kind;
+    let len = src.frame.len;
+    dst.frame.len = len;
+    dst.frame.data[..len].copy_from_slice(&src.frame.data[..len]);
     queue.head = (queue.head + 1) % WORK_QUEUE_CAPACITY;
     queue.count -= 1;
     true

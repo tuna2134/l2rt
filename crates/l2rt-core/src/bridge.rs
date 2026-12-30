@@ -43,35 +43,21 @@ const EMPTY_FDB_ENTRY: FdbEntry = FdbEntry {
     valid: false,
 };
 
-/// Fast inline FNV-1a + multiply hash of a MAC address, reduced modulo the
-/// number of FDB buckets.
+/// Fast inline multiply-hash of a MAC address, reduced modulo the number of
+/// FDB buckets.
 #[inline]
 fn hash_mac_bucket(mac: MacAddr) -> usize {
-    let mut hash = 0x811c_9dc5u32;
-    let bytes = mac.0;
-    hash ^= bytes[0] as u32;
-    hash = hash.wrapping_mul(0x0100_0193);
-    hash ^= bytes[1] as u32;
-    hash = hash.wrapping_mul(0x0100_0193);
-    hash ^= bytes[2] as u32;
-    hash = hash.wrapping_mul(0x0100_0193);
-    hash ^= bytes[3] as u32;
-    hash = hash.wrapping_mul(0x0100_0193);
-    hash ^= bytes[4] as u32;
-    hash = hash.wrapping_mul(0x0100_0193);
-    hash ^= bytes[5] as u32;
-    hash = hash.wrapping_mul(0x0100_0193);
-    // Final multiply-xorshift mix so the low bucket bits depend on all bits.
-    hash ^= hash >> 16;
-    hash = hash.wrapping_mul(0x7feb_352d);
-    hash ^= hash >> 15;
-    (hash as usize) % FDB_BUCKETS
+    let b = mac.0;
+    let x = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], 0, 0]);
+    let h = x.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (h >> 56) as usize % FDB_BUCKETS
 }
 
 /// IEEE 802.1D-style L2 learning bridge with fixed-size state.
 #[derive(Debug, Clone)]
 pub struct L2Bridge {
-    ports: [Option<PortId>; MAX_BRIDGE_PORTS],
+    ports: [PortId; MAX_BRIDGE_PORTS],
+    port_count: usize,
     /// Flat set-associative table: `FDB_BUCKETS` buckets of `FDB_WAYS` ways.
     fdb: [FdbEntry; MAX_FDB_ENTRIES],
     aging_ticks: u64,
@@ -81,7 +67,8 @@ impl L2Bridge {
     /// Create a new bridge with the given FDB aging threshold in ticks.
     pub const fn new(aging_ticks: u64) -> Self {
         Self {
-            ports: [None; MAX_BRIDGE_PORTS],
+            ports: [PortId(0); MAX_BRIDGE_PORTS],
+            port_count: 0,
             fdb: [EMPTY_FDB_ENTRY; MAX_FDB_ENTRIES],
             aging_ticks,
         }
@@ -89,29 +76,26 @@ impl L2Bridge {
 
     /// Register a port. Duplicate registration is ignored.
     pub fn add_port(&mut self, port: PortId) -> Result<(), RouterError> {
-        let mut free_index = None;
-        for (i, slot) in self.ports.iter().enumerate() {
-            match *slot {
-                Some(existing) if existing == port => return Ok(()),
-                None if free_index.is_none() => free_index = Some(i),
-                _ => {}
-            }
+        if self.ports[..self.port_count].contains(&port) {
+            return Ok(());
         }
-        match free_index {
-            Some(i) => {
-                self.ports[i] = Some(port);
-                Ok(())
-            }
-            None => Err(RouterError::BufferFull),
+        if self.port_count >= MAX_BRIDGE_PORTS {
+            return Err(RouterError::BufferFull);
         }
+        self.ports[self.port_count] = port;
+        self.port_count += 1;
+        Ok(())
     }
 
     /// Remove a port and invalidate all FDB entries learned on it.
     pub fn remove_port(&mut self, port: PortId) {
-        for slot in self.ports.iter_mut() {
-            if *slot == Some(port) {
-                *slot = None;
-            }
+        if let Some(idx) = self.ports[..self.port_count]
+            .iter()
+            .position(|&p| p == port)
+        {
+            self.ports
+                .copy_within(idx + 1..self.port_count, idx);
+            self.port_count -= 1;
         }
         for entry in self.fdb.iter_mut() {
             if entry.valid && entry.port == port {
@@ -232,12 +216,10 @@ impl L2Bridge {
     /// Copy the registered ports into `out`, returning how many were written.
     pub fn ports(&self, out: &mut [PortId; MAX_BRIDGE_PORTS]) -> usize {
         let mut count = 0usize;
-        for slot in self.ports.iter() {
-            if let Some(port) = *slot {
-                if count < out.len() {
-                    out[count] = port;
-                    count += 1;
-                }
+        for &port in self.ports[..self.port_count].iter() {
+            if count < out.len() {
+                out[count] = port;
+                count += 1;
             }
         }
         count
@@ -297,7 +279,7 @@ impl L2Bridge {
             ForwardDecision::Drop => 0,
             ForwardDecision::Unicast(target) => {
                 if target != ingress_port
-                    && self.ports.iter().any(|slot| *slot == Some(target))
+                    && self.ports[..self.port_count].contains(&target)
                 {
                     out[0] = target;
                     1
@@ -306,12 +288,10 @@ impl L2Bridge {
                 }
             }
             ForwardDecision::Flood => {
-                for slot in self.ports.iter() {
-                    if let Some(port) = *slot {
-                        if port != ingress_port && count < out.len() {
-                            out[count] = port;
-                            count += 1;
-                        }
+                for &port in self.ports[..self.port_count].iter() {
+                    if port != ingress_port && count < out.len() {
+                        out[count] = port;
+                        count += 1;
                     }
                 }
                 count

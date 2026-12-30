@@ -219,7 +219,19 @@ pub fn capacity_sectors() -> u64 {
     BLK_STATE.lock().capacity_sectors
 }
 
-fn submit_sector(sector: u64, is_write: bool, buf: &mut [u8; SECTOR_SIZE]) -> bool {
+enum SectorIo<'a> {
+    Read(&'a mut [u8; SECTOR_SIZE]),
+    Write(&'a [u8; SECTOR_SIZE]),
+}
+
+impl SectorIo<'_> {
+    fn is_write(&self) -> bool {
+        matches!(self, SectorIo::Write(_))
+    }
+}
+
+fn submit_sector(sector: u64, buf: SectorIo<'_>) -> bool {
+    let is_write = buf.is_write();
     let _io_guard = BLK_IO_LOCK.lock();
     let state = *BLK_STATE.lock();
     if !state.present || state.queue_size == 0 || state.queue_size > VIRTQ_SIZE {
@@ -252,9 +264,15 @@ fn submit_sector(sector: u64, is_write: bool, buf: &mut [u8; SECTOR_SIZE]) -> bo
                 sector,
             },
         );
-        for i in 0..SECTOR_SIZE {
-            let value = if is_write { buf[i] } else { 0 };
-            ptr::write_volatile(sector_ptr.add(i), value);
+        match &buf {
+            // SAFETY: `sector_ptr` points to the aligned 512-byte DMA sector
+            // buffer inside `BLK_DMA` and `src` is a distinct 512-byte array.
+            SectorIo::Write(src) => {
+                ptr::copy_nonoverlapping(src.as_ptr(), sector_ptr, SECTOR_SIZE);
+            }
+            // Keep deterministic buffer contents for a read request; the
+            // device will overwrite the sector via DMA.
+            SectorIo::Read(_) => ptr::write_bytes(sector_ptr, 0, SECTOR_SIZE),
         }
         ptr::write_volatile(status_ptr, 0xFF);
     }
@@ -301,7 +319,7 @@ fn submit_sector(sector: u64, is_write: bool, buf: &mut [u8; SECTOR_SIZE]) -> bo
         let entry = avail.add(4 + ring_slot * 2) as *mut u16;
         ptr::write_volatile(entry, 0u16);
     }
-    fence(Ordering::SeqCst);
+    fence(Ordering::Release);
     unsafe {
         ptr::write_volatile(avail_idx_ptr, avail_idx.wrapping_add(1));
     }
@@ -321,27 +339,29 @@ fn submit_sector(sector: u64, is_write: bool, buf: &mut [u8; SECTOR_SIZE]) -> bo
     if used_after == used_before {
         return false;
     }
-    fence(Ordering::SeqCst);
+    fence(Ordering::Acquire);
 
     let status = unsafe { ptr::read_volatile(status_ptr) };
     if status != 0 {
         return false;
     }
-    if !is_write {
-        for i in 0..SECTOR_SIZE {
-            buf[i] = unsafe { ptr::read_volatile(sector_ptr.add(i)) };
+    if let SectorIo::Read(dst) = buf {
+        // SAFETY: the device has completed the request (observed via
+        // `used.idx` and the acquire fence above) and DMA-written the full
+        // aligned 512-byte sector buffer; `dst` is a distinct 512-byte array.
+        unsafe {
+            ptr::copy_nonoverlapping(sector_ptr, dst.as_mut_ptr(), SECTOR_SIZE);
         }
     }
     true
 }
 
 fn read_sector(sector: u64, buf: &mut [u8; SECTOR_SIZE]) -> bool {
-    submit_sector(sector, false, buf)
+    submit_sector(sector, SectorIo::Read(buf))
 }
 
 fn write_sector(sector: u64, buf: &[u8; SECTOR_SIZE]) -> bool {
-    let mut sector_data = *buf;
-    submit_sector(sector, true, &mut sector_data)
+    submit_sector(sector, SectorIo::Write(buf))
 }
 
 /// Persistent configuration backend backed by sectors 0..16 of VirtIO-Blk.

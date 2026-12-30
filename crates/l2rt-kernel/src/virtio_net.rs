@@ -1,7 +1,7 @@
 //! Minimal legacy VirtIO-Net driver discovery and virtqueue setup.
 
 use core::cell::UnsafeCell;
-use core::sync::atomic::{Ordering, fence};
+use core::sync::atomic::{AtomicU16, AtomicUsize, Ordering, fence};
 
 use l2rt_core::MacAddr;
 
@@ -164,6 +164,12 @@ impl NicQueues {
     fn reset(&mut self) {
         self.rx.reset_rings();
         self.tx.reset_rings();
+        // TX packet buffers are only ever written by this driver, and only the
+        // bytes after the 10-byte header are overwritten on transmit, so zero
+        // the headers once here instead of per packet in the TX hot path.
+        for packet in self.tx_packets.iter_mut() {
+            packet.data[..VIRTIO_NET_HDR_LEN].fill(0);
+        }
         self.rx_last_used = 0;
         self.tx_seq = 0;
     }
@@ -211,6 +217,11 @@ impl NicTable {
 }
 
 static NICS: SpinLock<NicTable> = SpinLock::new(NicTable::new());
+/// Per-NIC legacy I/O BAR base, written once after successful init.
+/// 0 means the slot is not initialized.
+static NIC_IO_BASES: [AtomicU16; MAX_NICS] = [const { AtomicU16::new(0) }; MAX_NICS];
+/// Number of devices that have completed initialization.
+static NIC_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// Return true if a PCI device is a VirtIO-Net adapter supported by this driver.
 pub fn is_virtio_net(device: &PciDevice) -> bool {
@@ -295,6 +306,8 @@ pub fn init_device(device: &PciDevice) -> bool {
             present: true,
         };
     }
+    NIC_IO_BASES[slot].store(io_base, Ordering::Release);
+    NIC_COUNT.store(slot + 1, Ordering::Release);
 
     true
 }
@@ -330,14 +343,13 @@ fn populate_rx_queue(nic_queues: &mut NicQueues) {
     }
 }
 
-#[cfg_attr(not(feature = "interactive"), allow(dead_code))]
+#[inline]
 fn nic_io_base(nic_index: usize) -> Option<u16> {
-    let table = NICS.lock();
-    if nic_index < table.count && table.nics[nic_index].present {
-        Some(table.nics[nic_index].io_base)
-    } else {
-        None
+    if nic_index >= MAX_NICS {
+        return None;
     }
+    let io_base = NIC_IO_BASES[nic_index].load(Ordering::Acquire);
+    if io_base == 0 { None } else { Some(io_base) }
 }
 
 /// Poll one received Ethernet frame from `nic_index`.
@@ -363,7 +375,9 @@ pub fn poll_rx(nic_index: usize, out: &mut [u8]) -> Option<usize> {
     if used_idx == nic.rx_last_used {
         return None;
     }
-    fence(Ordering::SeqCst);
+    // x86_64 TSO: a compiler barrier suffices between the idx load and the
+    // used-ring entry load (acquire ordering; loads are not reordered).
+    fence(Ordering::Acquire);
 
     let used_slot = (nic.rx_last_used as usize) % VIRTQ_SIZE;
     let used_elem = unsafe {
@@ -396,12 +410,15 @@ pub fn poll_rx(nic_index: usize, out: &mut [u8]) -> Option<usize> {
             core::ptr::addr_of_mut!((*avail).ring[ring_slot]),
             descriptor_id as u16,
         );
-        fence(Ordering::SeqCst);
+        // Publish the ring entry before avail.idx: release fence is just a
+        // compiler barrier on x86_64 TSO (stores are not reordered).
+        fence(Ordering::Release);
         core::ptr::write_volatile(
             core::ptr::addr_of_mut!((*avail).idx),
             avail_idx.wrapping_add(1),
         );
     }
+    // Keep a full barrier before the MMIO/PIO kick.
     fence(Ordering::SeqCst);
     outw(io_base + LEGACY_QUEUE_NOTIFY, 0);
     Some(copy_len)
@@ -429,7 +446,9 @@ pub fn poll_rx_batch(nic_index: usize, frames: &mut [l2rt_core::PacketBuf]) -> u
     if used_idx == nic.rx_last_used {
         return 0;
     }
-    fence(Ordering::SeqCst);
+    // Acquire ordering between used.idx load and used-ring entry loads; on
+    // x86_64 TSO this is a compiler barrier only.
+    fence(Ordering::Acquire);
 
     let avail = nic.rx.avail.as_mut_ptr() as *mut VirtqAvail;
     let mut avail_idx =
@@ -475,13 +494,15 @@ pub fn poll_rx_batch(nic_index: usize, frames: &mut [l2rt_core::PacketBuf]) -> u
     }
 
     if recycled > 0 {
-        fence(Ordering::SeqCst);
+        // Release fence: compiler barrier on x86_64 TSO before publishing idx.
+        fence(Ordering::Release);
         unsafe {
             core::ptr::write_volatile(
                 core::ptr::addr_of_mut!((*avail).idx),
                 avail_idx,
             );
         }
+        // Full barrier immediately before the device kick.
         fence(Ordering::SeqCst);
         outw(io_base + LEGACY_QUEUE_NOTIFY, 0);
     }
@@ -530,8 +551,8 @@ pub fn send_tx_batch(nic_index: usize, frames: &[l2rt_core::PacketBuf]) -> usize
         nic.tx_seq = nic.tx_seq.wrapping_add(1);
         in_flight = in_flight.wrapping_add(1);
         {
+            // Header is zeroed once during init (reset()).
             let packet = &mut nic.tx_packets[slot];
-            packet.data[..VIRTIO_NET_HDR_LEN].fill(0);
             packet.data[VIRTIO_NET_HDR_LEN..VIRTIO_NET_HDR_LEN + bytes.len()]
                 .copy_from_slice(bytes);
         }
@@ -558,13 +579,15 @@ pub fn send_tx_batch(nic_index: usize, frames: &[l2rt_core::PacketBuf]) -> usize
     }
 
     if count > 0 {
-        fence(Ordering::SeqCst);
+        // Release fence: compiler barrier on x86_64 TSO before publishing idx.
+        fence(Ordering::Release);
         unsafe {
             core::ptr::write_volatile(
                 core::ptr::addr_of_mut!((*avail).idx),
                 avail_idx,
             );
         }
+        // Full barrier immediately before the device kick.
         fence(Ordering::SeqCst);
         outw(io_base + LEGACY_QUEUE_NOTIFY, 1);
     }
@@ -598,8 +621,8 @@ pub fn send_tx(nic_index: usize, frame: &[u8]) -> bool {
     let slot = (nic.tx_seq as usize) % TX_SLOT_COUNT;
     nic.tx_seq = nic.tx_seq.wrapping_add(1);
     {
+        // Header is zeroed once during init (reset()).
         let packet = &mut nic.tx_packets[slot];
-        packet.data[..VIRTIO_NET_HDR_LEN].fill(0);
         packet.data[VIRTIO_NET_HDR_LEN..VIRTIO_NET_HDR_LEN + frame.len()]
             .copy_from_slice(frame);
     }
@@ -623,12 +646,14 @@ pub fn send_tx(nic_index: usize, frame: &[u8]) -> bool {
             core::ptr::addr_of_mut!((*avail).ring[ring_slot]),
             slot as u16,
         );
-        fence(Ordering::SeqCst);
+        // Release fence: compiler barrier on x86_64 TSO before publishing idx.
+        fence(Ordering::Release);
         core::ptr::write_volatile(
             core::ptr::addr_of_mut!((*avail).idx),
             avail_idx.wrapping_add(1),
         );
     }
+    // Full barrier immediately before the device kick.
     fence(Ordering::SeqCst);
     outw(io_base + LEGACY_QUEUE_NOTIFY, 1);
     true
@@ -647,7 +672,7 @@ fn setup_queue(io_base: u16, queue_index: u16, queue: &mut Virtqueue) {
 
 /// Number of initialized VirtIO-Net devices.
 pub fn nic_count() -> usize {
-    NICS.lock().count
+    NIC_COUNT.load(Ordering::Acquire)
 }
 
 /// Snapshot information for an initialized NIC.

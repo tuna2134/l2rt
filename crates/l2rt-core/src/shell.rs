@@ -207,6 +207,7 @@ impl RouterShell {
         ctrl: &mut dyn RouterControl,
         out: &mut ShellOutput,
     ) -> ShellAction {
+        let mut line = [0u8; LINE_CAPACITY];
         for &byte in input {
             if byte == b'\n' && self.skip_lf {
                 self.skip_lf = false;
@@ -219,7 +220,6 @@ impl RouterShell {
                     if self.echo {
                         let _ = out.write_str("\r\n");
                     }
-                    let mut line = [0u8; LINE_CAPACITY];
                     let len = self.line_len;
                     line[..len].copy_from_slice(&self.line_buf[..len]);
                     self.line_len = 0;

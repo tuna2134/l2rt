@@ -166,26 +166,16 @@ impl Ipv4Cidr {
 
     #[inline]
     pub const fn matches(&self, ip: Ipv4Addr) -> bool {
-        if self.prefix_len > 32 {
+        let bits = self.prefix_len;
+        if bits > 32 {
             return false;
         }
-        let bits = self.prefix_len as usize;
-        let full = bits / 8;
-        let rem = bits % 8;
-        let mut i = 0usize;
-        while i < full {
-            if self.addr.0[i] != ip.0[i] {
-                return false;
-            }
-            i += 1;
-        }
-        if rem != 0 {
-            let mask = 0xFFu8 << (8 - rem);
-            if (self.addr.0[full] & mask) != (ip.0[full] & mask) {
-                return false;
-            }
-        }
-        true
+        let mask = if bits == 0 {
+            0u32
+        } else {
+            u32::MAX << (32 - bits)
+        };
+        (self.addr.to_u32() & mask) == (ip.to_u32() & mask)
     }
 }
 
@@ -210,26 +200,16 @@ impl Ipv6Cidr {
 
     #[inline]
     pub const fn matches(&self, ip: Ipv6Addr) -> bool {
-        if self.prefix_len > 128 {
+        let bits = self.prefix_len;
+        if bits > 128 {
             return false;
         }
-        let bits = self.prefix_len as usize;
-        let full = bits / 8;
-        let rem = bits % 8;
-        let mut i = 0usize;
-        while i < full {
-            if self.addr.0[i] != ip.0[i] {
-                return false;
-            }
-            i += 1;
-        }
-        if rem != 0 {
-            let mask = 0xFFu8 << (8 - rem);
-            if (self.addr.0[full] & mask) != (ip.0[full] & mask) {
-                return false;
-            }
-        }
-        true
+        let mask = if bits == 0 {
+            0u128
+        } else {
+            u128::MAX << (128 - bits)
+        };
+        (u128::from_be_bytes(self.addr.0) & mask) == (u128::from_be_bytes(ip.0) & mask)
     }
 }
 
@@ -511,12 +491,17 @@ impl RoutingTable {
             if !route.valid || !route.dest.matches(dst) {
                 continue;
             }
+            let prefix_len = route.dest.prefix_len;
+            // A matching /32 is the longest possible prefix; duplicate
+            // destinations are collapsed on insert, so it cannot be beaten.
+            if prefix_len == 32 {
+                return Some(*route);
+            }
             match best {
                 None => best = Some(*route),
                 Some(cur) => {
-                    if route.dest.prefix_len > cur.dest.prefix_len
-                        || (route.dest.prefix_len == cur.dest.prefix_len
-                            && route.metric < cur.metric)
+                    if prefix_len > cur.dest.prefix_len
+                        || (prefix_len == cur.dest.prefix_len && route.metric < cur.metric)
                     {
                         best = Some(*route);
                     }
@@ -581,12 +566,17 @@ impl RoutingTable {
             if !route.valid || !route.dest.matches(dst) {
                 continue;
             }
+            let prefix_len = route.dest.prefix_len;
+            // A matching /128 is the longest possible prefix; duplicate
+            // destinations are collapsed on insert, so it cannot be beaten.
+            if prefix_len == 128 {
+                return Some(*route);
+            }
             match best {
                 None => best = Some(*route),
                 Some(cur) => {
-                    if route.dest.prefix_len > cur.dest.prefix_len
-                        || (route.dest.prefix_len == cur.dest.prefix_len
-                            && route.metric < cur.metric)
+                    if prefix_len > cur.dest.prefix_len
+                        || (prefix_len == cur.dest.prefix_len && route.metric < cur.metric)
                     {
                         best = Some(*route);
                     }

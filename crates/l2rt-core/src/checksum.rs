@@ -10,13 +10,21 @@
 /// [`finalize_checksum`] for that.
 #[inline]
 pub fn ones_complement_sum(data: &[u8]) -> u32 {
-    let mut sum: u32 = 0;
-    let mut chunks = data.chunks_exact(2);
+    let mut acc: u64 = 0;
+    let mut chunks = data.chunks_exact(8);
     for chunk in &mut chunks {
+        let x = u64::from_be_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        acc += (x & 0x0000_FFFF_0000_FFFF) + ((x >> 16) & 0x0000_FFFF_0000_FFFF);
+    }
+    let mut sum = ((acc >> 32) + (acc & 0xFFFF_FFFF)) as u32;
+    let rest = chunks.remainder();
+    let mut words = rest.chunks_exact(2);
+    for chunk in &mut words {
         sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
     }
-    let rem = chunks.remainder();
-    if let Some(&byte) = rem.first() {
+    if let Some(&byte) = words.remainder().first() {
         sum += (byte as u32) << 8;
     }
     sum
@@ -25,9 +33,8 @@ pub fn ones_complement_sum(data: &[u8]) -> u32 {
 /// Fold carries into 16 bits and return the bitwise complement.
 #[inline]
 pub fn finalize_checksum(mut sum: u32) -> u16 {
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xFFFF) + (sum >> 16);
-    }
+    sum = (sum & 0xFFFF) + (sum >> 16);
+    sum = (sum & 0xFFFF) + (sum >> 16);
     !(sum as u16)
 }
 
@@ -106,6 +113,38 @@ mod tests {
         let data = [0x00, 0x01, 0xf2, 0x03, 0xf4, 0xf5, 0xf6, 0xf7];
         assert_eq!(ones_complement_sum(&data), 0x2ddf0);
         assert_eq!(finalize_checksum(0x2ddf0), 0x220d);
+    }
+
+    #[test]
+    fn ones_complement_sum_matches_reference_for_many_lengths() {
+        fn reference(data: &[u8]) -> u32 {
+            let mut sum: u32 = 0;
+            let mut i = 0;
+            while i + 1 < data.len() {
+                sum += u16::from_be_bytes([data[i], data[i + 1]]) as u32;
+                i += 2;
+            }
+            if i < data.len() {
+                sum += (data[i] as u32) << 8;
+            }
+            sum
+        }
+
+        let mut state = 0x1234_5678_9abc_def0u64;
+        let mut data = [0u8; 300];
+        for byte in data.iter_mut() {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            *byte = state as u8;
+        }
+        for len in 0..=data.len() {
+            assert_eq!(
+                ones_complement_sum(&data[..len]),
+                reference(&data[..len]),
+                "len={len}"
+            );
+        }
     }
 
     #[test]
