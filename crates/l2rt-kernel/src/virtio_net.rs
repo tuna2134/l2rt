@@ -842,6 +842,98 @@ pub fn poll_rx_batch(nic_index: usize, frames: &mut [l2rt_core::PacketBuf]) -> u
     count
 }
 
+/// Drain completed RX descriptors directly into `PacketWork` slots.
+///
+/// Works identically to `poll_rx_batch`, except each received frame is copied
+/// directly into `works[count].packet` and the slot's ingress port and tick are
+/// set in place, avoiding an intermediate receive-frame buffer copy.
+#[cfg_attr(not(feature = "interactive"), allow(dead_code))]
+pub fn poll_rx_work_batch(
+    nic_index: usize,
+    ingress_port: l2rt_core::PortId,
+    tick: u64,
+    works: &mut [l2rt_core::pipeline::PacketWork],
+) -> usize {
+    if nic_index >= MAX_NICS || !nic_is_ready(nic_index) || works.is_empty() {
+        return 0;
+    }
+
+    let queues = unsafe { &mut *NIC_QUEUES.0.get() };
+    let nic = &mut queues[nic_index];
+    let hdr_len = nic.hdr_len;
+    let used_ptr = nic.rx.used.as_ptr() as *const VirtqUsed;
+    let used_idx =
+        unsafe { core::ptr::read_volatile(core::ptr::addr_of!((*used_ptr).idx)) };
+    if used_idx == nic.rx_last_used {
+        return 0;
+    }
+    // Acquire ordering between used.idx load and used-ring entry loads; on
+    // x86_64 TSO this is a compiler barrier only.
+    fence(Ordering::Acquire);
+
+    let avail = nic.rx.avail.as_mut_ptr() as *mut VirtqAvail;
+    let mut avail_idx =
+        unsafe { core::ptr::read_volatile(core::ptr::addr_of!((*avail).idx)) };
+    let mut count = 0usize;
+    let mut recycled = 0usize;
+
+    while nic.rx_last_used != used_idx && count < works.len() {
+        let used_slot = (nic.rx_last_used as usize) % VIRTQ_SIZE;
+        let used_elem = unsafe {
+            core::ptr::read_volatile(core::ptr::addr_of!((*used_ptr).ring[used_slot]))
+        };
+        nic.rx_last_used = nic.rx_last_used.wrapping_add(1);
+
+        let descriptor_id = used_elem.id as usize;
+        if descriptor_id >= RX_SLOT_COUNT {
+            continue;
+        }
+        let used_len = used_elem.len as usize;
+        let frame_len = used_len
+            .saturating_sub(hdr_len)
+            .min(VIRTIO_NET_FRAME_MAX);
+        let packet = &nic.rx_packets[descriptor_id];
+        let work = &mut works[count];
+        let copy_len = frame_len.min(work.packet.data.len());
+        if copy_len > 0 {
+            work.packet.data[..copy_len]
+                .copy_from_slice(&packet.data[hdr_len..hdr_len + copy_len]);
+        }
+        work.packet.len = copy_len;
+        work.ingress_port = ingress_port;
+        work.tick = tick;
+        count += 1;
+
+        let ring_slot = (avail_idx as usize) % VIRTQ_SIZE;
+        unsafe {
+            core::ptr::write_volatile(
+                core::ptr::addr_of_mut!((*avail).ring[ring_slot]),
+                descriptor_id as u16,
+            );
+        }
+        avail_idx = avail_idx.wrapping_add(1);
+        recycled += 1;
+    }
+
+    if recycled > 0 {
+        // Release fence: compiler barrier on x86_64 TSO before publishing idx.
+        fence(Ordering::Release);
+        unsafe {
+            core::ptr::write_volatile(
+                core::ptr::addr_of_mut!((*avail).idx),
+                avail_idx,
+            );
+        }
+        // Full barrier immediately before the device kick.
+        fence(Ordering::SeqCst);
+        notify_queue(nic, 0);
+    }
+    if count > 0 {
+        NIC_RX_PACKETS[nic_index].fetch_add(count as u64, Ordering::Relaxed);
+    }
+    count
+}
+
 /// Transmit up to `frames.len()` Ethernet frames on `nic_index` in one burst.
 ///
 /// Valid frames are written into TX slots and appended to the TX available
@@ -871,6 +963,89 @@ pub fn send_tx_batch(nic_index: usize, frames: &[l2rt_core::PacketBuf]) -> usize
 
     for frame in frames {
         let bytes = frame.as_slice();
+        if bytes.is_empty() || bytes.len() > VIRTIO_NET_FRAME_MAX {
+            continue;
+        }
+        if in_flight >= TX_SLOT_COUNT as u16 {
+            break;
+        }
+
+        let slot = (nic.tx_seq as usize) % TX_SLOT_COUNT;
+        nic.tx_seq = nic.tx_seq.wrapping_add(1);
+        in_flight = in_flight.wrapping_add(1);
+        {
+            // Header is zeroed once during init (reset()).
+            let packet = &mut nic.tx_packets[slot];
+            packet.data[hdr_len..hdr_len + bytes.len()].copy_from_slice(bytes);
+        }
+        let address = &nic.tx_packets[slot] as *const VirtioNetPacket as u64;
+        let descriptor = VirtqDesc {
+            addr: address,
+            len: (hdr_len + bytes.len()) as u32,
+            flags: 0,
+            next: 0,
+        };
+        let ring_slot = (avail_idx as usize) % VIRTQ_SIZE;
+        unsafe {
+            core::ptr::write_volatile(
+                core::ptr::addr_of_mut!(nic.tx.desc[slot]),
+                descriptor,
+            );
+            core::ptr::write_volatile(
+                core::ptr::addr_of_mut!((*avail).ring[ring_slot]),
+                slot as u16,
+            );
+        }
+        avail_idx = avail_idx.wrapping_add(1);
+        count += 1;
+    }
+
+    if count > 0 {
+        // Release fence: compiler barrier on x86_64 TSO before publishing idx.
+        fence(Ordering::Release);
+        unsafe {
+            core::ptr::write_volatile(
+                core::ptr::addr_of_mut!((*avail).idx),
+                avail_idx,
+            );
+        }
+        // Full barrier immediately before the device kick.
+        fence(Ordering::SeqCst);
+        notify_queue(nic, 1);
+        NIC_TX_PACKETS[nic_index].fetch_add(count as u64, Ordering::Relaxed);
+    }
+    count
+}
+
+/// Transmit up to `frames.len()` Ethernet frame slices on `nic_index` in one
+/// burst without copying through intermediate packet buffers.
+///
+/// Works identically to `send_tx_batch`, except it accepts `&[&[u8]]` slices
+/// directly so callers can transmit straight from their TX batch storage.
+#[cfg_attr(not(feature = "interactive"), allow(dead_code))]
+pub fn send_tx_slices(nic_index: usize, frames: &[&[u8]]) -> usize {
+    if nic_index >= MAX_NICS || !nic_is_ready(nic_index) || frames.is_empty() {
+        return 0;
+    }
+
+    let queues = unsafe { &mut *NIC_QUEUES.0.get() };
+    let nic = &mut queues[nic_index];
+    let hdr_len = nic.hdr_len;
+    let used_ptr = nic.tx.used.as_ptr() as *const VirtqUsed;
+    let used_idx =
+        unsafe { core::ptr::read_volatile(core::ptr::addr_of!((*used_ptr).idx)) };
+    let mut in_flight = nic.tx_seq.wrapping_sub(used_idx);
+    if in_flight >= TX_SLOT_COUNT as u16 {
+        return 0;
+    }
+
+    let avail = nic.tx.avail.as_mut_ptr() as *mut VirtqAvail;
+    let mut avail_idx =
+        unsafe { core::ptr::read_volatile(core::ptr::addr_of!((*avail).idx)) };
+    let mut count = 0usize;
+
+    for frame in frames {
+        let bytes = *frame;
         if bytes.is_empty() || bytes.len() > VIRTIO_NET_FRAME_MAX {
             continue;
         }

@@ -122,6 +122,7 @@ impl L2Bridge {
     }
 
     /// Learn a source MAC address on an ingress port at `now_tick`.
+    #[inline]
     pub fn learn(&mut self, src_mac: MacAddr, ingress_port: PortId, now_tick: u64) {
         if !Self::is_learnable(src_mac) {
             return;
@@ -133,8 +134,10 @@ impl L2Bridge {
         // Update an existing valid entry (supports MAC move).
         for entry in bucket.iter_mut() {
             if entry.valid && entry.mac == src_mac {
-                entry.port = ingress_port;
-                entry.last_seen_tick = now_tick;
+                if entry.port != ingress_port || entry.last_seen_tick != now_tick {
+                    entry.port = ingress_port;
+                    entry.last_seen_tick = now_tick;
+                }
                 return;
             }
         }
@@ -170,6 +173,7 @@ impl L2Bridge {
     }
 
     /// Look up the egress port for `dst_mac`, ignoring expired entries.
+    #[inline]
     pub fn lookup(&self, dst_mac: MacAddr, now_tick: u64) -> Option<PortId> {
         let base = Self::bucket_base(hash_mac_bucket(dst_mac));
         let bucket = &self.fdb[base..base + FDB_WAYS];
@@ -226,6 +230,7 @@ impl L2Bridge {
     }
 
     /// Process an Ethernet frame received on `ingress_port`.
+    #[inline]
     pub fn process_frame(
         &mut self,
         ingress_port: PortId,

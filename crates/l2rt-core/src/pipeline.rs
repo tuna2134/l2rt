@@ -918,7 +918,7 @@ impl WorkerContext {
                 &mut self.encap_scratch,
                 &mut self.frag_scratch,
                 shared,
-                packet,
+                packet.as_slice(),
                 &egress_ports[i][..egress_counts[i]],
                 port_snapshot,
                 &mut tx_out[total..],
@@ -948,16 +948,14 @@ impl WorkerContext {
             .ok_or(RouterError::InvalidEtherType)?;
 
         match kind {
-            PortKind::Lan => {
-                self.inner_scratch.set_from_slice(frame)?;
-                self.process_lan_packet(
-                    shared,
-                    port_snapshot,
-                    ingress_port,
-                    now_tick,
-                    tx_out,
-                )
-            }
+            PortKind::Lan => self.forward_inner_frame(
+                shared,
+                port_snapshot,
+                ingress_port,
+                frame,
+                now_tick,
+                tx_out,
+            ),
             PortKind::EtherIpTunnel(cfg) => self.process_tunnel_frame(
                 shared,
                 port_snapshot,
@@ -990,16 +988,14 @@ impl WorkerContext {
             .ok_or(RouterError::InvalidEtherType)?;
 
         match kind {
-            PortKind::Lan => {
-                self.inner_scratch.copy_from_packet(&work.packet);
-                self.process_lan_packet(
-                    shared,
-                    port_snapshot,
-                    work.ingress_port,
-                    work.tick,
-                    tx_out,
-                )
-            }
+            PortKind::Lan => self.forward_inner_frame(
+                shared,
+                port_snapshot,
+                work.ingress_port,
+                work.packet.as_slice(),
+                work.tick,
+                tx_out,
+            ),
             PortKind::EtherIpTunnel(cfg) => self.process_tunnel_frame(
                 shared,
                 port_snapshot,
@@ -1021,31 +1017,49 @@ impl WorkerContext {
         }
     }
 
-    fn process_lan_packet(
+    /// Forward a decapsulated/LAN inner Ethernet frame, avoiding a scratch copy
+    /// unless TCP MSS clamping actually needs to modify the frame.
+    fn forward_inner_frame(
         &mut self,
         shared: &SharedRouterState,
         port_snapshot: &[PortEntry; MAX_ROUTER_PORTS],
         ingress_port: PortId,
+        frame: &[u8],
         now_tick: u64,
         tx_out: &mut [TxPacket],
     ) -> Result<usize, RouterError> {
-        if mss::clamp_tcp_mss_in_eth_frame(
-            self.inner_scratch.as_mut_slice(),
-            shared.config.max_mss,
-        )? {
-            self.stats.mss_clamped += 1;
+        if mss::inspect_tcp_mss_in_eth_frame(frame, shared.config.max_mss)? {
+            self.inner_scratch.set_from_slice(frame)?;
+            if mss::clamp_tcp_mss_in_eth_frame(
+                self.inner_scratch.as_mut_slice(),
+                shared.config.max_mss,
+            )? {
+                self.stats.mss_clamped += 1;
+            }
+            Self::forward_packet(
+                &mut self.stats,
+                &mut self.encap_scratch,
+                &mut self.frag_scratch,
+                shared,
+                port_snapshot,
+                ingress_port,
+                self.inner_scratch.as_slice(),
+                now_tick,
+                tx_out,
+            )
+        } else {
+            Self::forward_packet(
+                &mut self.stats,
+                &mut self.encap_scratch,
+                &mut self.frag_scratch,
+                shared,
+                port_snapshot,
+                ingress_port,
+                frame,
+                now_tick,
+                tx_out,
+            )
         }
-        Self::forward_packet(
-            &mut self.stats,
-            &mut self.encap_scratch,
-            &mut self.frag_scratch,
-            shared,
-            port_snapshot,
-            ingress_port,
-            &self.inner_scratch,
-            now_tick,
-            tx_out,
-        )
     }
 
     fn process_tunnel_frame(
@@ -1083,8 +1097,32 @@ impl WorkerContext {
                 Some(cfg.remote_ipv6),
             )?;
             self.stats.decapsulated += 1;
+            let needs_clamp = mss::inspect_tcp_mss_in_eth_frame(
+                decapsulated.inner_frame,
+                shared.config.max_mss,
+            )?;
             self.inner_scratch
                 .set_from_slice(decapsulated.inner_frame)?;
+            if needs_clamp
+                && mss::clamp_tcp_mss_in_eth_frame(
+                    self.inner_scratch.as_mut_slice(),
+                    shared.config.max_mss,
+                )?
+            {
+                self.stats.mss_clamped += 1;
+            }
+
+            Self::forward_packet(
+                &mut self.stats,
+                &mut self.encap_scratch,
+                &mut self.frag_scratch,
+                shared,
+                port_snapshot,
+                ingress_port,
+                self.inner_scratch.as_slice(),
+                now_tick,
+                tx_out,
+            )
         } else {
             let ipv6_trimmed = trim_nonfragment_ipv6(ipv6_slice)?;
             let decapsulated = etherip::decapsulate_ipv6_packet(
@@ -1093,27 +1131,15 @@ impl WorkerContext {
                 Some(cfg.remote_ipv6),
             )?;
             self.stats.decapsulated += 1;
-            self.inner_scratch
-                .set_from_slice(decapsulated.inner_frame)?;
+            self.forward_inner_frame(
+                shared,
+                port_snapshot,
+                ingress_port,
+                decapsulated.inner_frame,
+                now_tick,
+                tx_out,
+            )
         }
-        if mss::clamp_tcp_mss_in_eth_frame(
-            self.inner_scratch.as_mut_slice(),
-            shared.config.max_mss,
-        )? {
-            self.stats.mss_clamped += 1;
-        }
-
-        Self::forward_packet(
-            &mut self.stats,
-            &mut self.encap_scratch,
-            &mut self.frag_scratch,
-            shared,
-            port_snapshot,
-            ingress_port,
-            &self.inner_scratch,
-            now_tick,
-            tx_out,
-        )
     }
 
     fn process_generic_tunnel_frame(
@@ -1146,39 +1172,60 @@ impl WorkerContext {
                     self.stats.reassembled += 1;
                     let decapsulated =
                         cfg.decapsulate_ipv6_payload(self.encap_scratch.as_slice())?;
+                    self.stats.decapsulated += 1;
+                    let needs_clamp = mss::inspect_tcp_mss_in_eth_frame(
+                        decapsulated,
+                        shared.config.max_mss,
+                    )?;
                     self.inner_scratch.set_from_slice(decapsulated)?;
+                    if needs_clamp
+                        && mss::clamp_tcp_mss_in_eth_frame(
+                            self.inner_scratch.as_mut_slice(),
+                            shared.config.max_mss,
+                        )?
+                    {
+                        self.stats.mss_clamped += 1;
+                    }
+
+                    Self::forward_packet(
+                        &mut self.stats,
+                        &mut self.encap_scratch,
+                        &mut self.frag_scratch,
+                        shared,
+                        port_snapshot,
+                        ingress_port,
+                        self.inner_scratch.as_slice(),
+                        now_tick,
+                        tx_out,
+                    )
                 } else {
                     let ipv6_trimmed = trim_nonfragment_ipv6(ipv6_slice)?;
                     let decapsulated = cfg.decapsulate_ipv6_payload(ipv6_trimmed)?;
-                    self.inner_scratch.set_from_slice(decapsulated)?;
+                    self.stats.decapsulated += 1;
+                    self.forward_inner_frame(
+                        shared,
+                        port_snapshot,
+                        ingress_port,
+                        decapsulated,
+                        now_tick,
+                        tx_out,
+                    )
                 }
             }
             ETHERTYPE_IPV4 => {
                 let decapsulated = cfg.decapsulate_eth(frame)?;
-                self.inner_scratch.set_from_slice(decapsulated)?;
+                self.stats.decapsulated += 1;
+                self.forward_inner_frame(
+                    shared,
+                    port_snapshot,
+                    ingress_port,
+                    decapsulated,
+                    now_tick,
+                    tx_out,
+                )
             }
-            _ => return Err(RouterError::InvalidEtherType),
+            _ => Err(RouterError::InvalidEtherType),
         }
-        self.stats.decapsulated += 1;
-
-        if mss::clamp_tcp_mss_in_eth_frame(
-            self.inner_scratch.as_mut_slice(),
-            shared.config.max_mss,
-        )? {
-            self.stats.mss_clamped += 1;
-        }
-
-        Self::forward_packet(
-            &mut self.stats,
-            &mut self.encap_scratch,
-            &mut self.frag_scratch,
-            shared,
-            port_snapshot,
-            ingress_port,
-            &self.inner_scratch,
-            now_tick,
-            tx_out,
-        )
     }
 
     fn forward_packet(
@@ -1188,14 +1235,14 @@ impl WorkerContext {
         shared: &SharedRouterState,
         port_snapshot: &[PortEntry; MAX_ROUTER_PORTS],
         ingress_port: PortId,
-        packet: &PacketBuf,
+        frame: &[u8],
         now_tick: u64,
         tx_out: &mut [TxPacket],
     ) -> Result<usize, RouterError> {
         let mut egress_ports = [PortId(0); MAX_BRIDGE_PORTS];
         let egress_count = {
             let mut bridge = shared.bridge.lock();
-            let decision = bridge.process_frame(ingress_port, packet.as_slice(), now_tick)?;
+            let decision = bridge.process_frame(ingress_port, frame, now_tick)?;
             bridge.egress_ports(ingress_port, decision, &mut egress_ports)
         };
 
@@ -1204,7 +1251,7 @@ impl WorkerContext {
             encap_scratch,
             frag_scratch,
             shared,
-            packet,
+            frame,
             &egress_ports[..egress_count],
             port_snapshot,
             tx_out,
@@ -1216,7 +1263,7 @@ impl WorkerContext {
         encap_scratch: &mut PacketBuf,
         frag_scratch: &mut [PacketBuf; MAX_FRAGMENTS_PER_PACKET],
         shared: &SharedRouterState,
-        packet: &PacketBuf,
+        frame: &[u8],
         egress_ports: &[PortId],
         port_snapshot: &[PortEntry; MAX_ROUTER_PORTS],
         tx_out: &mut [TxPacket],
@@ -1234,7 +1281,7 @@ impl WorkerContext {
                 shared,
                 egress_port,
                 kind,
-                packet,
+                frame,
                 tx_out,
                 &mut out_count,
             )?;
@@ -1249,7 +1296,7 @@ impl WorkerContext {
         shared: &SharedRouterState,
         egress_port: PortId,
         kind: PortKind,
-        packet: &PacketBuf,
+        frame: &[u8],
         tx_out: &mut [TxPacket],
         out_count: &mut usize,
     ) -> Result<(), RouterError> {
@@ -1259,35 +1306,27 @@ impl WorkerContext {
                     return Err(RouterError::BufferFull);
                 }
                 tx_out[*out_count].egress_port = egress_port;
-                tx_out[*out_count].packet.copy_from_packet(packet);
+                tx_out[*out_count].packet.set_from_slice(frame)?;
                 *out_count += 1;
                 Ok(())
             }
             PortKind::EtherIpTunnel(cfg) => {
                 let outer_ipv6_len =
-                    IPV6_HEADER_LEN + etherip::ETHERIP_HEADER_LEN + packet.len;
+                    IPV6_HEADER_LEN + etherip::ETHERIP_HEADER_LEN + frame.len();
                 if outer_ipv6_len <= shared.config.tunnel_mtu {
                     if *out_count >= tx_out.len() {
-                        etherip::encapsulate_ipv6_into(
-                            packet.as_slice(),
-                            &cfg,
-                            encap_scratch,
-                        )?;
+                        etherip::encapsulate_ipv6_into(frame, &cfg, encap_scratch)?;
                         stats.encapsulated += 1;
                         return Err(RouterError::BufferFull);
                     }
                     let slot = &mut tx_out[*out_count];
-                    etherip::encapsulate_ipv6_into(
-                        packet.as_slice(),
-                        &cfg,
-                        &mut slot.packet,
-                    )?;
+                    etherip::encapsulate_ipv6_into(frame, &cfg, &mut slot.packet)?;
                     slot.egress_port = egress_port;
                     *out_count += 1;
                     stats.encapsulated += 1;
                     Ok(())
                 } else {
-                    etherip::encapsulate_ipv6_into(packet.as_slice(), &cfg, encap_scratch)?;
+                    etherip::encapsulate_ipv6_into(frame, &cfg, encap_scratch)?;
                     stats.encapsulated += 1;
                     Self::emit_outer_tunnel_packet(
                         stats,
@@ -1305,21 +1344,21 @@ impl WorkerContext {
                 let outer_ipv6_len = cfg
                     .overhead_bytes()
                     .saturating_sub(ETH_HEADER_LEN)
-                    .saturating_add(packet.len);
+                    .saturating_add(frame.len());
                 if !cfg.encapsulates_ipv6() || outer_ipv6_len <= shared.config.tunnel_mtu {
                     if *out_count >= tx_out.len() {
-                        cfg.encapsulate_into(packet.as_slice(), encap_scratch)?;
+                        cfg.encapsulate_into(frame, encap_scratch)?;
                         stats.encapsulated += 1;
                         return Err(RouterError::BufferFull);
                     }
                     let slot = &mut tx_out[*out_count];
-                    cfg.encapsulate_into(packet.as_slice(), &mut slot.packet)?;
+                    cfg.encapsulate_into(frame, &mut slot.packet)?;
                     slot.egress_port = egress_port;
                     *out_count += 1;
                     stats.encapsulated += 1;
                     Ok(())
                 } else {
-                    cfg.encapsulate_into(packet.as_slice(), encap_scratch)?;
+                    cfg.encapsulate_into(frame, encap_scratch)?;
                     stats.encapsulated += 1;
                     Self::emit_outer_tunnel_packet(
                         stats,

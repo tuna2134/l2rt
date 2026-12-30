@@ -102,6 +102,13 @@ fn tunnel_config() -> EtherIpTunnelConfig {
     )
 }
 
+#[inline(always)]
+#[cfg_attr(not(feature = "interactive"), allow(dead_code))]
+fn fast_tsc_to_ms(tsc: u64) -> u64 {
+    // 2^64 / 1_000_000 = 18_446_744_073_709.55... -> exact to <1ppm without hardware u64 div.
+    ((tsc as u128).wrapping_mul(18_446_744_073_710u128) >> 64) as u64
+}
+
 fn router_tick() -> u64 {
     rdtsc() / 1_000_000
 }
@@ -2470,8 +2477,8 @@ mod interactive {
         bridge_tx: &[TxPacket],
         nic_total: usize,
         control: &KernelRouterControl,
-        nic_tx_buf: &mut [PacketBuf],
     ) {
+        let mut tx_refs: [&[u8]; MAX_TX_BATCH] = [&[]; MAX_TX_BATCH];
         for egress_nic in 0..nic_total {
             let mut out_n = 0usize;
             for tx in bridge_tx.iter().take(emitted) {
@@ -2486,19 +2493,19 @@ mod interactive {
                 } else {
                     continue;
                 };
-                if target == egress_nic && out_n < nic_tx_buf.len() {
-                    nic_tx_buf[out_n].copy_from_packet(&tx.packet);
+                if target == egress_nic && out_n < tx_refs.len() {
+                    tx_refs[out_n] = tx.packet.as_slice();
                     out_n += 1;
                 }
             }
             if out_n > 0 {
-                let mut sent = virtio_net::send_tx_batch(egress_nic, &nic_tx_buf[..out_n]);
+                let mut sent = virtio_net::send_tx_slices(egress_nic, &tx_refs[..out_n]);
                 let mut spins = 0usize;
                 while sent < out_n && spins < 2000 {
                     core::hint::spin_loop();
-                    sent += virtio_net::send_tx_batch(
+                    sent += virtio_net::send_tx_slices(
                         egress_nic,
-                        &nic_tx_buf[sent..out_n],
+                        &tx_refs[sent..out_n],
                     );
                     spins += 1;
                 }
@@ -2546,7 +2553,6 @@ mod interactive {
             tick: 0,
         }; 32];
         let mut bridge_tx = [TxPacket::default(); MAX_TX_BATCH];
-        let mut nic_tx_buf = [PacketBuf::new(); MAX_TX_BATCH];
         let mut tcp_in = [0u8; 4096];
         let mut shell_in = [0u8; 512];
         let mut tcp_out = [0u8; 4096];
@@ -2559,6 +2565,8 @@ mod interactive {
         let mut ssh_authenticated = false;
         let has_nic = virtio_net::nic_count() > 0;
         let mut last_rs_ms = now_ms();
+        let mut last_rs_check_ms: i64 = i64::MIN;
+        let mut last_underlay_refresh_ms: i64 = i64::MIN;
         let mut rs_attempts: u32 = 0;
         let mut last_poll_ms: i64 = i64::MIN;
         const IDLE_HALT_THRESHOLD: u32 = 50_000;
@@ -2599,15 +2607,26 @@ mod interactive {
             }
 
             // ---- VirtIO-Net RX/TX + TCP transport ------------------------------
-            let tick_amount = router_tick();
-            let millis = now_ms();
+            let tick_amount = fast_tsc_to_ms(rdtsc());
+            let millis = tick_amount as i64;
             let mut tcp_in_len = 0usize;
-            let mut rx_nic0_count = 0usize;
+
+            // Poll NIC 0 before touching the management stack so EtherIP
+            // underlay traffic can bypass MGMT_LIVE and smoltcp entirely.
+            let rx_nic0_count = if has_nic {
+                virtio_net::poll_rx_batch(0, &mut rx_frames[..])
+            } else {
+                0
+            };
+            if rx_nic0_count > 0 {
+                had_activity = true;
+            }
 
             // Periodic Router Solicitation retries (RFC 4861): if autoconf is
             // enabled but no RA-derived address exists yet (e.g. the bridge
             // link came up after boot), re-send RS with backoff.
-            if has_nic && !control.lan_disabled {
+            if has_nic && !control.lan_disabled && millis != last_rs_check_ms {
+                last_rs_check_ms = millis;
                 let needs_rs = MGMT_LIVE
                     .with(|stack| {
                         stack.ipv6_ra_autoconf() && stack.effective_ipv6().is_none()
@@ -2630,46 +2649,97 @@ mod interactive {
                 }
             }
 
-            MGMT_LIVE.with(|stack| {
-                let mut received = 0usize;
-                if has_nic {
-                    received = virtio_net::poll_rx_batch(0, &mut rx_frames[..]);
-                    rx_nic0_count = received;
-                    if received > 0 {
-                        had_activity = true;
-                    }
-                    for frame in rx_frames.iter().take(received) {
-                        let _ = stack.push_rx_frame(frame.as_slice(), tick_amount);
+            // Classify NIC 0 frames: matching EtherIP underlay frames go
+            // straight into bridge work slots; everything else stays queued
+            // for the management stack.
+            let mut tun_n = 0usize;
+            let mut mgmt_rx_idx = [0usize; 32];
+            let mut mgmt_rx_count = 0usize;
+            let mut tunnel_rx_cfg = None;
+            if has_nic && control.bridge_active && !control.tunnel_disabled {
+                tunnel_rx_cfg = control.tunnel;
+            }
+            if let Some(tun_cfg) = tunnel_rx_cfg {
+                for idx in 0..rx_nic0_count {
+                    let frame = &rx_frames[idx];
+                    let b = frame.as_slice();
+                    if b.len() >= 14 + 40
+                        && b[12] == 0x86
+                        && b[13] == 0xDD
+                        && (b[14 + 6] == 97 || b[14 + 6] == 44)
+                        && &b[14 + 8..14 + 24] == &tun_cfg.remote_ipv6.0
+                        && &b[14 + 24..14 + 40] == &tun_cfg.local_ipv6.0
+                    {
+                        control.learn_tunnel_underlay_mac(MacAddr::new([
+                            b[6], b[7], b[8], b[9], b[10], b[11],
+                        ]));
+                        if tun_n < bridge_works.len() {
+                            bridge_works[tun_n].ingress_port = control.tunnel_port_id();
+                            bridge_works[tun_n].tick = tick_amount;
+                            bridge_works[tun_n].packet.copy_from_packet(frame);
+                            tun_n += 1;
+                        }
+                    } else if mgmt_rx_count < mgmt_rx_idx.len() {
+                        mgmt_rx_idx[mgmt_rx_count] = idx;
+                        mgmt_rx_count += 1;
                     }
                 }
-                if received > 0
-                    || ssh_pending_off != ssh_pending_len
-                    || tcp_connected
-                    || millis != last_poll_ms
-                {
+            } else {
+                for idx in 0..rx_nic0_count {
+                    if mgmt_rx_count < mgmt_rx_idx.len() {
+                        mgmt_rx_idx[mgmt_rx_count] = idx;
+                        mgmt_rx_count += 1;
+                    }
+                }
+            }
+
+            // Process tunnel RX immediately for lowest possible latency.
+            if tun_n > 0 {
+                let nic_total = virtio_net::nic_count().min(virtio_net::MAX_NICS);
+                let emitted = bridge_worker.process_batch(
+                    &SHARED_LIVE,
+                    &bridge_works[..tun_n],
+                    &mut bridge_tx,
+                );
+                if emitted > 0 {
+                    had_activity = true;
+                    emit_bridge_tx(emitted, &bridge_tx, nic_total, &control);
+                }
+            }
+
+            if mgmt_rx_count > 0
+                || ssh_pending_off != ssh_pending_len
+                || tcp_connected
+                || millis != last_poll_ms
+            {
+                MGMT_LIVE.with(|stack| {
+                    for &idx in mgmt_rx_idx.iter().take(mgmt_rx_count) {
+                        let _ = stack.push_rx_frame(rx_frames[idx].as_slice(), tick_amount);
+                    }
                     let _ = stack.poll(millis);
                     last_poll_ms = millis;
-                }
-                tcp_connected = stack.ssh_is_connected();
-                while tcp_in_len < tcp_in.len() {
-                    let n = stack.ssh_recv(&mut tcp_in[tcp_in_len..]);
-                    if n == 0 {
-                        break;
+                    tcp_connected = stack.ssh_is_connected();
+                    while tcp_in_len < tcp_in.len() {
+                        let n = stack.ssh_recv(&mut tcp_in[tcp_in_len..]);
+                        if n == 0 {
+                            break;
+                        }
+                        tcp_in_len += n;
                     }
-                    tcp_in_len += n;
-                }
-                if ssh_pending_off < ssh_pending_len {
-                    let sent = stack.ssh_send(&ssh_pending_tx[ssh_pending_off..ssh_pending_len]);
-                    ssh_pending_off += sent;
-                    if sent > 0 {
-                        let _ = stack.poll(millis);
-                        last_poll_ms = millis;
+                    if ssh_pending_off < ssh_pending_len {
+                        let sent =
+                            stack.ssh_send(&ssh_pending_tx[ssh_pending_off..ssh_pending_len]);
+                        ssh_pending_off += sent;
+                        if sent > 0 {
+                            let _ = stack.poll(millis);
+                            last_poll_ms = millis;
+                        }
                     }
-                }
-                if drain_tx_to_nic(stack, &mut tx_frames, has_nic) {
-                    had_activity = true;
-                }
-            });
+                    if drain_tx_to_nic(stack, &mut tx_frames, has_nic) {
+                        had_activity = true;
+                    }
+                });
+            }
             if tcp_in_len > 0 {
                 had_activity = true;
             }
@@ -2683,64 +2753,46 @@ mod interactive {
             }
 
             // ---- Live L2 bridge data plane -------------------------------------
-            control.refresh_tunnel_underlay_mac();
+            if mgmt_rx_count > 0 || millis.saturating_sub(last_underlay_refresh_ms) >= 500 {
+                control.refresh_tunnel_underlay_mac();
+                last_underlay_refresh_ms = millis;
+            }
             if has_nic && control.bridge_active {
                 let nic_total = virtio_net::nic_count().min(virtio_net::MAX_NICS);
-
-                // Handle underlay EtherIP RX from NIC 0 before the per-NIC loop
-                // overwrites rx_frames with frames from other NICs.
-                let mut tun_n = 0usize;
-                if !control.tunnel_disabled {
-                    if let Some(tun_cfg) = control.tunnel {
-                        for frame in rx_frames.iter().take(rx_nic0_count) {
-                            let b = frame.as_slice();
-                            if b.len() >= 14 + 40
-                                && b[12] == 0x86
-                                && b[13] == 0xDD
-                                && (b[14 + 6] == 97 || b[14 + 6] == 44)
-                                && &b[14 + 8..14 + 24] == &tun_cfg.remote_ipv6.0
-                                && &b[14 + 24..14 + 40] == &tun_cfg.local_ipv6.0
-                            {
-                                control.learn_tunnel_underlay_mac(MacAddr::new([
-                                    b[6], b[7], b[8], b[9], b[10], b[11],
-                                ]));
-                                if tun_n < bridge_works.len() {
-                                    bridge_works[tun_n].ingress_port =
-                                        control.tunnel_port_id();
-                                    bridge_works[tun_n].tick = tick_amount;
-                                    bridge_works[tun_n].packet.copy_from_packet(frame);
-                                    tun_n += 1;
-                                }
-                            }
-                        }
-                    }
-                }
-                if tun_n > 0 {
-                    let emitted = bridge_worker.process_batch(
-                        &SHARED_LIVE,
-                        &bridge_works[..tun_n],
-                        &mut bridge_tx,
-                    );
-                    if emitted > 0 {
-                        had_activity = true;
-                        emit_bridge_tx(
-                            emitted,
-                            &bridge_tx,
-                            nic_total,
-                            &control,
-                            &mut nic_tx_buf,
-                        );
-                    }
-                }
-
                 for nic_idx in 0..nic_total {
                     if (control.bridge_nic_mask & (1u8 << nic_idx)) == 0 {
                         continue;
                     }
                     let n = if nic_idx == 0 {
-                        rx_nic0_count
+                        if tunnel_rx_cfg.is_some() {
+                            if mgmt_rx_count == 0 {
+                                continue;
+                            }
+                            for i in 0..mgmt_rx_count {
+                                let frame_idx = mgmt_rx_idx[i];
+                                bridge_works[i].ingress_port = PortId(0);
+                                bridge_works[i].tick = tick_amount;
+                                bridge_works[i].packet.copy_from_packet(&rx_frames[frame_idx]);
+                            }
+                            mgmt_rx_count
+                        } else {
+                            if rx_nic0_count == 0 {
+                                continue;
+                            }
+                            for i in 0..rx_nic0_count {
+                                bridge_works[i].ingress_port = PortId(0);
+                                bridge_works[i].tick = tick_amount;
+                                bridge_works[i].packet.copy_from_packet(&rx_frames[i]);
+                            }
+                            rx_nic0_count
+                        }
                     } else {
-                        let count = virtio_net::poll_rx_batch(nic_idx, &mut rx_frames[..]);
+                        let count = virtio_net::poll_rx_work_batch(
+                            nic_idx,
+                            PortId(nic_idx as u16),
+                            tick_amount,
+                            &mut bridge_works[..],
+                        );
                         if count > 0 {
                             had_activity = true;
                         }
@@ -2748,11 +2800,6 @@ mod interactive {
                     };
                     if n == 0 {
                         continue;
-                    }
-                    for i in 0..n {
-                        bridge_works[i].ingress_port = PortId(nic_idx as u16);
-                        bridge_works[i].tick = tick_amount;
-                        bridge_works[i].packet.copy_from_packet(&rx_frames[i]);
                     }
                     let emitted = bridge_worker.process_batch(
                         &SHARED_LIVE,
@@ -2763,13 +2810,7 @@ mod interactive {
                         continue;
                     }
                     had_activity = true;
-                    emit_bridge_tx(
-                        emitted,
-                        &bridge_tx,
-                        nic_total,
-                        &control,
-                        &mut nic_tx_buf,
-                    );
+                    emit_bridge_tx(emitted, &bridge_tx, nic_total, &control);
                 }
             }
 
