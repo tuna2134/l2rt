@@ -433,7 +433,11 @@ fn cmd_interfaces(ctrl: &dyn RouterControl, out: &mut ShellOutput) -> fmt::Resul
             kind,
             info.state.as_str()
         )?;
-        write_mac(out, info.mac)?;
+        if info.mac.is_zero() {
+            write!(out, "-")?;
+        } else {
+            write_mac(out, info.mac)?;
+        }
         write!(out, " ipv4 ")?;
         match info.ipv4 {
             Some(cidr) => write!(out, "{}", cidr)?,
@@ -1174,6 +1178,28 @@ mod tests {
         out.clear();
         shell.execute_line("show if", &mut ctrl, &mut out);
         assert!(out.as_str().contains("Port 0 (lan)"));
+    }
+
+    #[test]
+    fn show_interfaces_renders_zero_mac_as_dash() {
+        let mut shell = RouterShell::new(true);
+        let mut ctrl = MockControl::new();
+        ctrl.interfaces.push(InterfaceInfo {
+            port: PortId(0),
+            is_tunnel: false,
+            state: InterfaceState::Unconfigured,
+            mac: MacAddr::ZERO,
+            ipv4: None,
+            ipv6: None,
+            ipv6_ra: false,
+            underlay_ipv6: None,
+        });
+        let mut out = ShellOutput::new();
+        shell.execute_line("show interfaces", &mut ctrl, &mut out);
+        let text = out.as_str();
+        assert!(text.contains("Port 0 (lan)"));
+        assert!(text.contains("mac -"), "output was: {text}");
+        assert!(!text.contains("00:00:00:00:00:00"));
     }
 
     #[test]

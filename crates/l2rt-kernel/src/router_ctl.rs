@@ -67,32 +67,38 @@ const BENCH_BATCH: usize = 4;
 
 /// Derive a locally-administered unicast MAC guaranteed to differ from `lan_mac`.
 fn derive_independent_tunnel_mac(lan_mac: MacAddr) -> MacAddr {
+    if lan_mac.is_zero() {
+        return MacAddr::ZERO;
+    }
     let mut bytes = lan_mac.0;
     // Set locally-administered bit (0x02), clear multicast bit (0x01).
     bytes[0] = (bytes[0] | 0x02) & !0x01;
-    bytes[5] ^= 0x01;
+    bytes[5] = bytes[5].wrapping_add(1);
+    if bytes[5] == 0 {
+        bytes[5] = 2;
+    }
     if bytes == lan_mac.0 {
-        bytes[4] ^= 0x01;
+        bytes[4] = bytes[4].wrapping_add(1);
     }
     MacAddr::new(bytes)
 }
 
-/// Read LAN MAC from VirtIO-Net NIC 0 (falling back to TEST_LOCAL_MAC only if no NIC is present).
-fn detect_lan_mac() -> MacAddr {
+/// Read LAN MAC from VirtIO-Net NIC 0 if present and non-zero.
+fn detect_lan_mac() -> Option<MacAddr> {
     virtio_net::nic_info(0)
         .map(|nic| nic.mac)
-        .unwrap_or(LOCAL_MAC)
+        .filter(|mac| !mac.is_zero())
 }
 
 /// Read Tunnel MAC from VirtIO-Net NIC 1 if present and distinct from `lan_mac`;
 /// otherwise derive a locally-administered MAC independent from `lan_mac`.
-fn detect_tunnel_mac(lan_mac: MacAddr) -> MacAddr {
+fn detect_tunnel_mac(lan_mac: Option<MacAddr>) -> Option<MacAddr> {
     if let Some(nic1) = virtio_net::nic_info(1) {
-        if nic1.mac != lan_mac && !nic1.mac.is_zero() {
-            return nic1.mac;
+        if !nic1.mac.is_zero() && Some(nic1.mac) != lan_mac {
+            return Some(nic1.mac);
         }
     }
-    derive_independent_tunnel_mac(lan_mac)
+    lan_mac.map(derive_independent_tunnel_mac)
 }
 
 /// Self-test fixture for the legacy EtherIP tunnel configuration.
@@ -427,8 +433,10 @@ impl KernelRouterControl {
         peer: Option<&'static MgmtSlot>,
         shared: &'static SharedRouterState,
     ) -> Self {
-        let lan_mac = detect_lan_mac();
-        let tunnel_mac = detect_tunnel_mac(lan_mac);
+        let lan_opt = detect_lan_mac();
+        let tun_opt = detect_tunnel_mac(lan_opt);
+        let lan_mac = lan_opt.unwrap_or(MacAddr::ZERO);
+        let tunnel_mac = tun_opt.unwrap_or(MacAddr::ZERO);
         Self {
             slot,
             peer,
@@ -457,7 +465,7 @@ impl KernelRouterControl {
             slot,
             peer,
             shared,
-            lan_mac: detect_lan_mac(),
+            lan_mac: detect_lan_mac().unwrap_or(LOCAL_MAC),
             lan_disabled: false,
             tunnel_mac: tunnel.local_mac,
             tunnel: Some(tunnel),
@@ -1551,20 +1559,29 @@ fn build_ra_frame(
 }
 
 fn run_interface_policy_selftest() -> bool {
-    let lan_mac = detect_lan_mac();
-    let tunnel_mac = detect_tunnel_mac(lan_mac);
+    let lan_opt = detect_lan_mac();
+    let tun_opt = detect_tunnel_mac(lan_opt);
+    let lan_mac = lan_opt.unwrap_or(MacAddr::ZERO);
+    let tunnel_mac = tun_opt.unwrap_or(MacAddr::ZERO);
     if let Some(nic0) = virtio_net::nic_info(0) {
-        if lan_mac != nic0.mac {
+        if lan_opt.is_some() && lan_mac != nic0.mac {
             return false;
         }
     }
-    if tunnel_mac == lan_mac {
+    if let Some(lan) = lan_opt {
+        if tunnel_mac == lan {
+            return false;
+        }
+        if let Some(nic1) = virtio_net::nic_info(1) {
+            if nic1.mac != lan && !nic1.mac.is_zero() && tunnel_mac != nic1.mac {
+                return false;
+            }
+        }
+    } else if lan_mac != MacAddr::ZERO || tunnel_mac != MacAddr::ZERO {
         return false;
     }
-    if let Some(nic1) = virtio_net::nic_info(1) {
-        if nic1.mac != lan_mac && !nic1.mac.is_zero() && tunnel_mac != nic1.mac {
-            return false;
-        }
+    if lan_mac == LOCAL_MAC && lan_opt.is_none() {
+        return false;
     }
 
     MGMT_TEST_C.init(StackConfig::unconfigured(lan_mac));
@@ -2175,7 +2192,7 @@ mod interactive {
     }
 
     fn interactive_loop() {
-        let lan_mac = detect_lan_mac();
+        let lan_mac = detect_lan_mac().unwrap_or(MacAddr::ZERO);
         MGMT_LIVE.init(StackConfig::unconfigured(lan_mac));
         if SHARED_LIVE.add_lan_port(LAN_PORT).is_err() {
             serial_println!("[live] failed to configure router ports");

@@ -275,8 +275,8 @@ pub extern "efiapi" fn efi_main(
     }
     serial_println!();
 
-    serial_println!("[pci] Scanning bus 0...");
-    pci::scan_bus0(|device| {
+    serial_println!("[pci] Scanning PCI buses...");
+    pci::scan_all(|device| {
         serial_println!(
             "[pci] {:02x}:{:02x}.{} vendor={:#06x} device={:#06x} bar0={:#010x}",
             device.bus,
@@ -289,7 +289,8 @@ pub extern "efiapi" fn efi_main(
         if storage::is_virtio_blk(&device) {
             if storage::init_device(&device) {
                 serial_println!(
-                    "[virtio-blk] initialized device at 00:{:02x}.{} io={:#06x} capacity={} sectors",
+                    "[virtio-blk] initialized device at {:02x}:{:02x}.{} io={:#06x} capacity={} sectors",
+                    device.bus,
                     device.device,
                     device.function,
                     device.bar0 & !0x3,
@@ -297,7 +298,8 @@ pub extern "efiapi" fn efi_main(
                 );
             } else {
                 serial_println!(
-                    "[virtio-blk] found device at 00:{:02x}.{} but legacy I/O BAR0 unavailable",
+                    "[virtio-blk] found device at {:02x}:{:02x}.{} but legacy I/O BAR0 unavailable",
+                    device.bus,
                     device.device,
                     device.function
                 );
@@ -306,14 +308,16 @@ pub extern "efiapi" fn efi_main(
         if virtio_net::is_virtio_net(&device) {
             if virtio_net::init_device(&device) {
                 serial_println!(
-                    "[virtio-net] initialized device at 00:{:02x}.{} io={:#06x}",
+                    "[virtio-net] initialized device at {:02x}:{:02x}.{} io={:#06x}",
+                    device.bus,
                     device.device,
                     device.function,
                     device.bar0 & !0x3
                 );
             } else {
                 serial_println!(
-                    "[virtio-net] found device at 00:{:02x}.{} but legacy I/O BAR0 unavailable",
+                    "[virtio-net] found device at {:02x}:{:02x}.{} but initialization failed",
+                    device.bus,
                     device.device,
                     device.function
                 );
