@@ -224,6 +224,16 @@ pub extern "efiapi" fn efi_main(
     serial_println!("  l2rt OS - bare-metal UEFI x86_64 L2 tunnel router kernel");
     serial_println!("============================================================");
 
+    let cpu = rng::detect_cpu_features();
+    serial_println!(
+        "[cpu] features: SSE2={} SSE4.2={} AVX={} AES-NI={} RDRAND={}",
+        cpu.sse2,
+        cpu.sse42,
+        cpu.avx,
+        cpu.aesni,
+        cpu.rdrand
+    );
+
     let system_table = system_table as *const uefi::EfiSystemTable;
     let rsdp = match uefi::find_rsdp(system_table) {
         Some(rsdp) => rsdp,

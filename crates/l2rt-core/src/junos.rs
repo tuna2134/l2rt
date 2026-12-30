@@ -1,1 +1,2777 @@
-//! Juniper Junos-style hierarchical configuration and operational CLI shell (placeholder).
+//! Juniper Junos-style hierarchical configuration and operational CLI shell.
+//!
+//! This module is `no_std` compatible and uses only fixed-size buffers. It
+//! integrates with the router shell actions through [`crate::shell`].
+
+use core::fmt::{self, Write};
+
+use crate::routing::{
+    Ipv4Addr, Ipv4Cidr, Ipv6Cidr, parse_ipv4, parse_ipv4_cidr, parse_ipv6, parse_ipv6_cidr,
+};
+use crate::shell::{RouterControl, RouterShell, ShellAction, ShellOutput};
+use crate::types::{Ipv6Addr, PortId};
+
+/// Maximum number of configured interfaces.
+pub const MAX_JUNOS_INTERFACES: usize = 8;
+/// Maximum number of configured tunnels.
+pub const MAX_JUNOS_TUNNELS: usize = 8;
+/// Maximum number of IPv4 static routes.
+pub const MAX_JUNOS_STATIC_V4: usize = 32;
+/// Maximum number of IPv6 static routes.
+pub const MAX_JUNOS_STATIC_V6: usize = 32;
+
+const NAME_CAPACITY: usize = 32;
+const LINE_CAPACITY: usize = 256;
+const HIERARCHY_CAPACITY: usize = 128;
+const USER_CAPACITY: usize = 32;
+const MAX_TOKENS: usize = 32;
+const DEFAULT_HOST_NAME: &str = "l2rt";
+const DEFAULT_TCP_MSS: u16 = 1360;
+const DEFAULT_ETHERIP_MTU: usize = 1280;
+const DEFAULT_VXLAN_MTU: usize = 1500;
+const DEFAULT_VXLAN_PORT: u16 = 4789;
+const DEFAULT_PING_COUNT: u16 = 4;
+const MAX_PING_COUNT: u16 = 16;
+const DEFAULT_BENCH_PACKETS: usize = 1000;
+
+fn copy_name(dst: &mut [u8; NAME_CAPACITY], dst_len: &mut usize, name: &str) -> bool {
+    if name.is_empty() || name.len() > NAME_CAPACITY {
+        return false;
+    }
+    dst.fill(0);
+    dst[..name.len()].copy_from_slice(name.as_bytes());
+    *dst_len = name.len();
+    true
+}
+
+fn name_str(buf: &[u8; NAME_CAPACITY], len: usize) -> &str {
+    let len = len.min(NAME_CAPACITY);
+    core::str::from_utf8(&buf[..len]).unwrap_or("")
+}
+
+/// A configured interface address stanza.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InterfaceConfig {
+    pub name: [u8; NAME_CAPACITY],
+    pub name_len: usize,
+    pub ipv4: Option<Ipv4Cidr>,
+    pub ipv6: Option<Ipv6Cidr>,
+    pub valid: bool,
+}
+
+impl InterfaceConfig {
+    pub const EMPTY: Self = Self {
+        name: [0u8; NAME_CAPACITY],
+        name_len: 0,
+        ipv4: None,
+        ipv6: None,
+        valid: false,
+    };
+
+    pub fn name(&self) -> &str {
+        name_str(&self.name, self.name_len)
+    }
+
+    pub fn set_name(&mut self, name: &str) -> bool {
+        copy_name(&mut self.name, &mut self.name_len, name)
+    }
+}
+
+impl Default for InterfaceConfig {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+/// Supported tunnel encapsulation types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TunnelKind {
+    EtherIpV6,
+    Vxlan,
+}
+
+impl TunnelKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::EtherIpV6 => "etherip-v6",
+            Self::Vxlan => "vxlan",
+        }
+    }
+}
+
+/// A configured tunnel stanza.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TunnelStanza {
+    pub name: [u8; NAME_CAPACITY],
+    pub name_len: usize,
+    pub kind: TunnelKind,
+    pub vni: u32,
+    pub local_v4: Option<Ipv4Addr>,
+    pub remote_v4: Option<Ipv4Addr>,
+    pub local_v6: Option<Ipv6Addr>,
+    pub remote_v6: Option<Ipv6Addr>,
+    pub dst_port: u16,
+    pub mtu: usize,
+    pub valid: bool,
+}
+
+impl TunnelStanza {
+    pub const EMPTY: Self = Self {
+        name: [0u8; NAME_CAPACITY],
+        name_len: 0,
+        kind: TunnelKind::EtherIpV6,
+        vni: 0,
+        local_v4: None,
+        remote_v4: None,
+        local_v6: None,
+        remote_v6: None,
+        dst_port: 0,
+        mtu: 0,
+        valid: false,
+    };
+
+    pub fn name(&self) -> &str {
+        name_str(&self.name, self.name_len)
+    }
+
+    pub fn set_name(&mut self, name: &str) -> bool {
+        copy_name(&mut self.name, &mut self.name_len, name)
+    }
+
+    fn local_display(&self) -> EndpointDisplay {
+        if let Some(v6) = self.local_v6 {
+            EndpointDisplay::V6(v6)
+        } else if let Some(v4) = self.local_v4 {
+            EndpointDisplay::V4(v4)
+        } else {
+            EndpointDisplay::None
+        }
+    }
+
+    fn remote_display(&self) -> EndpointDisplay {
+        if let Some(v6) = self.remote_v6 {
+            EndpointDisplay::V6(v6)
+        } else if let Some(v4) = self.remote_v4 {
+            EndpointDisplay::V4(v4)
+        } else {
+            EndpointDisplay::None
+        }
+    }
+}
+
+impl Default for TunnelStanza {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+enum EndpointDisplay {
+    V4(Ipv4Addr),
+    V6(Ipv6Addr),
+    None,
+}
+
+impl fmt::Display for EndpointDisplay {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::V4(addr) => write!(f, "{}", addr),
+            Self::V6(addr) => write!(f, "{}", addr),
+            Self::None => f.write_str("-"),
+        }
+    }
+}
+
+type StaticRouteV4 = (Ipv4Cidr, Ipv4Addr, PortId, u16);
+type StaticRouteV6 = (Ipv6Cidr, Ipv6Addr, PortId, u16);
+
+const EMPTY_STATIC_V4: StaticRouteV4 = (
+    Ipv4Cidr::new(Ipv4Addr::UNSPECIFIED, 0),
+    Ipv4Addr::UNSPECIFIED,
+    PortId(0),
+    0,
+);
+const EMPTY_STATIC_V6: StaticRouteV6 = (
+    Ipv6Cidr::new(Ipv6Addr::UNSPECIFIED, 0),
+    Ipv6Addr::UNSPECIFIED,
+    PortId(0),
+    0,
+);
+
+/// Complete hierarchical Junos-style configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JunosConfig {
+    pub host_name: [u8; NAME_CAPACITY],
+    pub host_name_len: usize,
+    pub tcp_mss: u16,
+    pub interfaces: [InterfaceConfig; MAX_JUNOS_INTERFACES],
+    pub tunnels: [TunnelStanza; MAX_JUNOS_TUNNELS],
+    pub static_routes_v4: [StaticRouteV4; MAX_JUNOS_STATIC_V4],
+    pub static_routes_v4_len: usize,
+    pub static_routes_v6: [StaticRouteV6; MAX_JUNOS_STATIC_V6],
+    pub static_routes_v6_len: usize,
+}
+
+impl JunosConfig {
+    pub const fn new() -> Self {
+        Self {
+            host_name: [0u8; NAME_CAPACITY],
+            host_name_len: 0,
+            tcp_mss: DEFAULT_TCP_MSS,
+            interfaces: [InterfaceConfig::EMPTY; MAX_JUNOS_INTERFACES],
+            tunnels: [TunnelStanza::EMPTY; MAX_JUNOS_TUNNELS],
+            static_routes_v4: [EMPTY_STATIC_V4; MAX_JUNOS_STATIC_V4],
+            static_routes_v4_len: 0,
+            static_routes_v6: [EMPTY_STATIC_V6; MAX_JUNOS_STATIC_V6],
+            static_routes_v6_len: 0,
+        }
+    }
+
+    pub fn host_name_str(&self) -> &str {
+        name_str(&self.host_name, self.host_name_len)
+    }
+
+    pub fn set_host_name(&mut self, name: &str) -> bool {
+        copy_name(&mut self.host_name, &mut self.host_name_len, name)
+    }
+
+    pub fn find_interface(&self, name: &str) -> Option<&InterfaceConfig> {
+        self.interfaces
+            .iter()
+            .find(|iface| iface.valid && iface.name() == name)
+    }
+
+    pub fn find_tunnel(&self, name: &str) -> Option<&TunnelStanza> {
+        self.tunnels
+            .iter()
+            .find(|tunnel| tunnel.valid && tunnel.name() == name)
+    }
+
+    /// Validate all configured stanzas and fixed-table capacities.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.host_name_len == 0 || self.host_name_len > NAME_CAPACITY {
+            return Err("invalid host-name");
+        }
+        if core::str::from_utf8(&self.host_name[..self.host_name_len]).is_err() {
+            return Err("invalid host-name");
+        }
+        if self.tcp_mss == 0 {
+            return Err("tcp-mss must be non-zero");
+        }
+        if self.static_routes_v4_len > MAX_JUNOS_STATIC_V4
+            || self.static_routes_v6_len > MAX_JUNOS_STATIC_V6
+        {
+            return Err("static route table overflow");
+        }
+
+        for (i, iface) in self.interfaces.iter().enumerate() {
+            if !iface.valid {
+                continue;
+            }
+            if iface.name_len == 0 || iface.name_len > NAME_CAPACITY {
+                return Err("invalid interface name");
+            }
+            if core::str::from_utf8(&iface.name[..iface.name_len]).is_err() {
+                return Err("invalid interface name");
+            }
+            for other in self.interfaces.iter().skip(i + 1) {
+                if other.valid && other.name() == iface.name() {
+                    return Err("duplicate interface name");
+                }
+            }
+            match iface.ipv4 {
+                Some(cidr) if cidr.prefix_len > 32 => return Err("invalid IPv4 prefix"),
+                _ => {}
+            }
+            match iface.ipv6 {
+                Some(cidr) if cidr.prefix_len > 128 => return Err("invalid IPv6 prefix"),
+                _ => {}
+            }
+            if iface.ipv4.is_none() && iface.ipv6.is_none() {
+                return Err("interface has no address");
+            }
+        }
+
+        for (i, tunnel) in self.tunnels.iter().enumerate() {
+            if !tunnel.valid {
+                continue;
+            }
+            if tunnel.name_len == 0 || tunnel.name_len > NAME_CAPACITY {
+                return Err("invalid tunnel name");
+            }
+            if core::str::from_utf8(&tunnel.name[..tunnel.name_len]).is_err() {
+                return Err("invalid tunnel name");
+            }
+            for other in self.tunnels.iter().skip(i + 1) {
+                if other.valid && other.name() == tunnel.name() {
+                    return Err("duplicate tunnel name");
+                }
+            }
+            if tunnel.mtu == 0 {
+                return Err("invalid tunnel mtu");
+            }
+            match tunnel.kind {
+                TunnelKind::EtherIpV6 => {
+                    if tunnel.local_v6.is_none() || tunnel.remote_v6.is_none() {
+                        return Err("etherip tunnel requires IPv6 local and remote");
+                    }
+                }
+                TunnelKind::Vxlan => {
+                    let has_v4 = tunnel.local_v4.is_some() && tunnel.remote_v4.is_some();
+                    let has_v6 = tunnel.local_v6.is_some() && tunnel.remote_v6.is_some();
+                    if !has_v4 && !has_v6 {
+                        return Err("vxlan tunnel requires local and remote endpoints");
+                    }
+                    if tunnel.dst_port == 0 {
+                        return Err("invalid vxlan port");
+                    }
+                }
+            }
+        }
+
+        for route in self.static_routes_v4.iter().take(self.static_routes_v4_len) {
+            if route.0.prefix_len > 32 {
+                return Err("invalid IPv4 route prefix");
+            }
+        }
+        for route in self.static_routes_v6.iter().take(self.static_routes_v6_len) {
+            if route.0.prefix_len > 128 {
+                return Err("invalid IPv6 route prefix");
+            }
+        }
+        Ok(())
+    }
+
+    /// Format the configuration in hierarchical Junos brace syntax.
+    pub fn write_hierarchical(&self, out: &mut dyn Write) -> fmt::Result {
+        writeln!(out, "system {{")?;
+        writeln!(out, "    host-name {};", self.host_name_str())?;
+        writeln!(out, "}}")?;
+
+        let has_interfaces = self.interfaces.iter().any(|iface| iface.valid);
+        let has_tunnels = self.tunnels.iter().any(|tunnel| tunnel.valid);
+        if has_interfaces || has_tunnels {
+            writeln!(out, "interfaces {{")?;
+            for iface in self.interfaces.iter().filter(|iface| iface.valid) {
+                writeln!(out, "    {} {{", iface.name())?;
+                writeln!(out, "        unit 0 {{")?;
+                if let Some(cidr) = iface.ipv4 {
+                    writeln!(out, "            family inet {{")?;
+                    writeln!(out, "                address {};", cidr)?;
+                    writeln!(out, "            }}")?;
+                }
+                if let Some(cidr) = iface.ipv6 {
+                    writeln!(out, "            family inet6 {{")?;
+                    writeln!(out, "                address {};", cidr)?;
+                    writeln!(out, "            }}")?;
+                }
+                writeln!(out, "        }}")?;
+                writeln!(out, "    }}")?;
+            }
+            for tunnel in self.tunnels.iter().filter(|tunnel| tunnel.valid) {
+                writeln!(out, "    {} {{", tunnel.name())?;
+                writeln!(out, "        unit 0 {{")?;
+                writeln!(out, "            tunnel {{")?;
+                writeln!(out, "                type {};", tunnel.kind.as_str())?;
+                if tunnel.kind == TunnelKind::Vxlan {
+                    writeln!(out, "                vni {};", tunnel.vni)?;
+                }
+                writeln!(out, "                local {};", tunnel.local_display())?;
+                writeln!(out, "                remote {};", tunnel.remote_display())?;
+                if tunnel.kind == TunnelKind::Vxlan {
+                    writeln!(out, "                port {};", tunnel.dst_port)?;
+                }
+                writeln!(out, "                mtu {};", tunnel.mtu)?;
+                writeln!(out, "            }}")?;
+                writeln!(out, "        }}")?;
+                writeln!(out, "    }}")?;
+            }
+            writeln!(out, "}}")?;
+        }
+
+        if self.static_routes_v4_len > 0 || self.static_routes_v6_len > 0 {
+            writeln!(out, "routing-options {{")?;
+            if self.static_routes_v4_len > 0 {
+                writeln!(out, "    static {{")?;
+                for (cidr, next_hop, _port, metric) in
+                    self.static_routes_v4.iter().take(self.static_routes_v4_len)
+                {
+                    writeln!(out, "        route {} {{", cidr)?;
+                    writeln!(out, "            next-hop {};", next_hop)?;
+                    writeln!(out, "            metric {};", metric)?;
+                    writeln!(out, "        }}")?;
+                }
+                writeln!(out, "    }}")?;
+            }
+            if self.static_routes_v6_len > 0 {
+                writeln!(out, "    rib inet6.0 {{")?;
+                writeln!(out, "        static {{")?;
+                for (cidr, next_hop, _port, metric) in
+                    self.static_routes_v6.iter().take(self.static_routes_v6_len)
+                {
+                    writeln!(out, "            route {} {{", cidr)?;
+                    writeln!(out, "                next-hop {};", next_hop)?;
+                    writeln!(out, "                metric {};", metric)?;
+                    writeln!(out, "            }}")?;
+                }
+                writeln!(out, "        }}")?;
+                writeln!(out, "    }}")?;
+            }
+            writeln!(out, "}}")?;
+        }
+
+        writeln!(out, "security {{")?;
+        writeln!(out, "    flow {{")?;
+        writeln!(out, "        tcp-mss {{")?;
+        writeln!(out, "            all-tcp {{")?;
+        writeln!(out, "                mss {};", self.tcp_mss)?;
+        writeln!(out, "            }}")?;
+        writeln!(out, "        }}")?;
+        writeln!(out, "    }}")?;
+        writeln!(out, "}}")
+    }
+
+    /// Format the configuration as flat `set` commands.
+    pub fn write_set(&self, out: &mut dyn Write) -> fmt::Result {
+        writeln!(out, "set system host-name {}", self.host_name_str())?;
+        for iface in self.interfaces.iter().filter(|iface| iface.valid) {
+            if let Some(cidr) = iface.ipv4 {
+                writeln!(
+                    out,
+                    "set interfaces {} unit 0 family inet address {}",
+                    iface.name(),
+                    cidr
+                )?;
+            }
+            if let Some(cidr) = iface.ipv6 {
+                writeln!(
+                    out,
+                    "set interfaces {} unit 0 family inet6 address {}",
+                    iface.name(),
+                    cidr
+                )?;
+            }
+        }
+        for tunnel in self.tunnels.iter().filter(|tunnel| tunnel.valid) {
+            write_tunnel_set_line(out, "", tunnel)?;
+        }
+        for (cidr, next_hop, _port, metric) in
+            self.static_routes_v4.iter().take(self.static_routes_v4_len)
+        {
+            writeln!(
+                out,
+                "set routing-options static route {} next-hop {} metric {}",
+                cidr, next_hop, metric
+            )?;
+        }
+        for (cidr, next_hop, _port, metric) in
+            self.static_routes_v6.iter().take(self.static_routes_v6_len)
+        {
+            writeln!(
+                out,
+                "set routing-options rib inet6.0 static route {} next-hop {} metric {}",
+                cidr, next_hop, metric
+            )?;
+        }
+        writeln!(
+            out,
+            "set security flow tcp-mss all-tcp mss {}",
+            self.tcp_mss
+        )
+    }
+
+    /// Write a `show | compare` style diff from `self` (active) to `candidate`.
+    pub fn write_diff(&self, candidate: &Self, out: &mut dyn Write) -> fmt::Result {
+        if self.host_name_str() != candidate.host_name_str() {
+            writeln!(
+                out,
+                "- set system host-name {}",
+                self.host_name_str()
+            )?;
+            writeln!(
+                out,
+                "+ set system host-name {}",
+                candidate.host_name_str()
+            )?;
+        }
+        if self.tcp_mss != candidate.tcp_mss {
+            writeln!(
+                out,
+                "- set security flow tcp-mss all-tcp mss {}",
+                self.tcp_mss
+            )?;
+            writeln!(
+                out,
+                "+ set security flow tcp-mss all-tcp mss {}",
+                candidate.tcp_mss
+            )?;
+        }
+
+        // Interfaces: removals/changes from active.
+        for old in self.interfaces.iter().filter(|iface| iface.valid) {
+            let new = candidate.find_interface(old.name());
+            if let Some(old4) = old.ipv4 {
+                if new.and_then(|iface| iface.ipv4) != Some(old4) {
+                    writeln!(
+                        out,
+                        "- set interfaces {} unit 0 family inet address {}",
+                        old.name(),
+                        old4
+                    )?;
+                }
+            }
+            if let Some(old6) = old.ipv6 {
+                if new.and_then(|iface| iface.ipv6) != Some(old6) {
+                    writeln!(
+                        out,
+                        "- set interfaces {} unit 0 family inet6 address {}",
+                        old.name(),
+                        old6
+                    )?;
+                }
+            }
+        }
+        // Interfaces: additions/changes in candidate.
+        for new in candidate.interfaces.iter().filter(|iface| iface.valid) {
+            let old = self.find_interface(new.name());
+            if let Some(new4) = new.ipv4 {
+                if old.and_then(|iface| iface.ipv4) != Some(new4) {
+                    writeln!(
+                        out,
+                        "+ set interfaces {} unit 0 family inet address {}",
+                        new.name(),
+                        new4
+                    )?;
+                }
+            }
+            if let Some(new6) = new.ipv6 {
+                if old.and_then(|iface| iface.ipv6) != Some(new6) {
+                    writeln!(
+                        out,
+                        "+ set interfaces {} unit 0 family inet6 address {}",
+                        new.name(),
+                        new6
+                    )?;
+                }
+            }
+        }
+
+        // Tunnels.
+        for old in self.tunnels.iter().filter(|tunnel| tunnel.valid) {
+            let same = candidate
+                .find_tunnel(old.name())
+                .map(|new| tunnel_equal(old, new))
+                .unwrap_or(false);
+            if !same {
+                write_tunnel_set_line(out, "- ", old)?;
+            }
+        }
+        for new in candidate.tunnels.iter().filter(|tunnel| tunnel.valid) {
+            let same = self
+                .find_tunnel(new.name())
+                .map(|old| tunnel_equal(old, new))
+                .unwrap_or(false);
+            if !same {
+                write_tunnel_set_line(out, "+ ", new)?;
+            }
+        }
+
+        // IPv4 static routes.
+        for old in self.static_routes_v4.iter().take(self.static_routes_v4_len) {
+            let same = candidate.static_routes_v4[..candidate.static_routes_v4_len]
+                .iter()
+                .any(|new| new.0 == old.0 && new == old);
+            if !same {
+                writeln!(
+                    out,
+                    "- set routing-options static route {} next-hop {} metric {}",
+                    old.0, old.1, old.3
+                )?;
+            }
+        }
+        for new in candidate.static_routes_v4.iter().take(candidate.static_routes_v4_len) {
+            let same = self.static_routes_v4[..self.static_routes_v4_len]
+                .iter()
+                .any(|old| old.0 == new.0 && old == new);
+            if !same {
+                writeln!(
+                    out,
+                    "+ set routing-options static route {} next-hop {} metric {}",
+                    new.0, new.1, new.3
+                )?;
+            }
+        }
+
+        // IPv6 static routes.
+        for old in self.static_routes_v6.iter().take(self.static_routes_v6_len) {
+            let same = candidate.static_routes_v6[..candidate.static_routes_v6_len]
+                .iter()
+                .any(|new| new.0 == old.0 && new == old);
+            if !same {
+                writeln!(
+                    out,
+                    "- set routing-options rib inet6.0 static route {} next-hop {} metric {}",
+                    old.0, old.1, old.3
+                )?;
+            }
+        }
+        for new in candidate.static_routes_v6.iter().take(candidate.static_routes_v6_len) {
+            let same = self.static_routes_v6[..self.static_routes_v6_len]
+                .iter()
+                .any(|old| old.0 == new.0 && old == new);
+            if !same {
+                writeln!(
+                    out,
+                    "+ set routing-options rib inet6.0 static route {} next-hop {} metric {}",
+                    new.0, new.1, new.3
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Default for JunosConfig {
+    fn default() -> Self {
+        let mut config = Self::new();
+        let _ = config.set_host_name(DEFAULT_HOST_NAME);
+        config
+    }
+}
+
+impl fmt::Display for JunosConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.write_hierarchical(f)
+    }
+}
+
+fn tunnel_equal(a: &TunnelStanza, b: &TunnelStanza) -> bool {
+    a.name() == b.name()
+        && a.kind == b.kind
+        && a.vni == b.vni
+        && a.local_v4 == b.local_v4
+        && a.remote_v4 == b.remote_v4
+        && a.local_v6 == b.local_v6
+        && a.remote_v6 == b.remote_v6
+        && a.dst_port == b.dst_port
+        && a.mtu == b.mtu
+}
+
+fn write_tunnel_set_line(out: &mut dyn Write, prefix: &str, tunnel: &TunnelStanza) -> fmt::Result {
+    match tunnel.kind {
+        TunnelKind::EtherIpV6 => writeln!(
+            out,
+            "{}set interfaces {} tunnel type etherip-v6 local {} remote {} mtu {}",
+            prefix,
+            tunnel.name(),
+            tunnel.local_display(),
+            tunnel.remote_display(),
+            tunnel.mtu
+        ),
+        TunnelKind::Vxlan => writeln!(
+            out,
+            "{}set interfaces {} tunnel type vxlan vni {} local {} remote {} port {} mtu {}",
+            prefix,
+            tunnel.name(),
+            tunnel.vni,
+            tunnel.local_display(),
+            tunnel.remote_display(),
+            tunnel.dst_port,
+            tunnel.mtu
+        ),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShowMode {
+    Brace,
+    Set,
+    Compare,
+}
+
+/// Interactive Junos-style operational and configuration shell.
+pub struct JunosShell {
+    line_buf: [u8; LINE_CAPACITY],
+    line_len: usize,
+    skip_lf: bool,
+    /// Whether printable input is echoed to the output stream.
+    pub echo: bool,
+    user: [u8; USER_CAPACITY],
+    user_len: usize,
+    /// Committed, active configuration.
+    pub active: JunosConfig,
+    /// Candidate configuration being edited.
+    pub candidate: JunosConfig,
+    /// True while in configuration mode.
+    pub config_mode: bool,
+    hierarchy: [u8; HIERARCHY_CAPACITY],
+    hierarchy_len: usize,
+}
+
+impl JunosShell {
+    pub fn new(echo: bool) -> Self {
+        let mut shell = Self {
+            line_buf: [0u8; LINE_CAPACITY],
+            line_len: 0,
+            skip_lf: false,
+            echo,
+            user: [0u8; USER_CAPACITY],
+            user_len: 0,
+            active: JunosConfig::default(),
+            candidate: JunosConfig::default(),
+            config_mode: false,
+            hierarchy: [0u8; HIERARCHY_CAPACITY],
+            hierarchy_len: 0,
+        };
+        let _ = shell.set_user("admin");
+        shell
+    }
+
+    pub fn with_user(echo: bool, user: &str) -> Self {
+        let mut shell = Self::new(echo);
+        let _ = shell.set_user(user);
+        shell
+    }
+
+    pub fn set_user(&mut self, user: &str) -> bool {
+        if user.is_empty() || user.len() > USER_CAPACITY {
+            return false;
+        }
+        self.user.fill(0);
+        self.user[..user.len()].copy_from_slice(user.as_bytes());
+        self.user_len = user.len();
+        true
+    }
+
+    pub fn user_str(&self) -> &str {
+        let len = self.user_len.min(USER_CAPACITY);
+        core::str::from_utf8(&self.user[..len]).unwrap_or("")
+    }
+
+    fn hierarchy_str(&self) -> &str {
+        let len = self.hierarchy_len.min(HIERARCHY_CAPACITY);
+        core::str::from_utf8(&self.hierarchy[..len]).unwrap_or("")
+    }
+
+    fn set_hierarchy(&mut self, path: &str) -> bool {
+        let path = path.trim();
+        if path.len() > HIERARCHY_CAPACITY {
+            return false;
+        }
+        self.hierarchy.fill(0);
+        self.hierarchy[..path.len()].copy_from_slice(path.as_bytes());
+        self.hierarchy_len = path.len();
+        true
+    }
+
+    /// Write the current mode-appropriate prompt.
+    pub fn write_prompt(&self, out: &mut ShellOutput) {
+        if self.config_mode {
+            let _ = out.write_str("[edit");
+            if self.hierarchy_len > 0 {
+                let _ = write!(out, " {}", self.hierarchy_str());
+            }
+            let _ = write!(
+                out,
+                "]\r\n{}@{}# ",
+                self.user_str(),
+                self.active.host_name_str()
+            );
+        } else {
+            let _ = write!(
+                out,
+                "{}@{}> ",
+                self.user_str(),
+                self.active.host_name_str()
+            );
+        }
+    }
+
+    /// Write startup banner followed by the initial prompt.
+    pub fn write_banner_and_prompt(&self, out: &mut ShellOutput) {
+        let _ = writeln!(out, "l2rt Junos-style CLI");
+        self.write_prompt(out);
+    }
+
+    /// Feed raw terminal bytes through the line editor.
+    pub fn feed_bytes(
+        &mut self,
+        input: &[u8],
+        ctrl: &mut dyn RouterControl,
+        out: &mut ShellOutput,
+    ) -> ShellAction {
+        for &byte in input {
+            if byte == b'\n' && self.skip_lf {
+                self.skip_lf = false;
+                continue;
+            }
+            self.skip_lf = false;
+
+            match byte {
+                b'\r' | b'\n' => {
+                    if self.echo {
+                        let _ = out.write_str("\r\n");
+                    }
+                    let mut line = [0u8; LINE_CAPACITY];
+                    let len = self.line_len;
+                    line[..len].copy_from_slice(&self.line_buf[..len]);
+                    self.line_len = 0;
+                    if byte == b'\r' {
+                        self.skip_lf = true;
+                    }
+                    let line_str = core::str::from_utf8(&line[..len]).unwrap_or("");
+                    let action = self.execute_line(line_str, ctrl, out);
+                    if action != ShellAction::Continue {
+                        return action;
+                    }
+                    self.write_prompt(out);
+                }
+                0x03 => {
+                    self.line_len = 0;
+                    if self.echo {
+                        let _ = out.write_str("^C\r\n");
+                    }
+                    self.write_prompt(out);
+                }
+                0x08 | 0x7F => {
+                    if self.line_len > 0 {
+                        self.line_len -= 1;
+                        if self.echo {
+                            let _ = out.write_str("\x08 \x08");
+                        }
+                    }
+                }
+                0x20..=0x7E => {
+                    if self.line_len < LINE_CAPACITY {
+                        self.line_buf[self.line_len] = byte;
+                        self.line_len += 1;
+                        if self.echo {
+                            let _ = out.write_char(byte as char);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        ShellAction::Continue
+    }
+
+    /// Execute one complete command line in the current mode.
+    pub fn execute_line(
+        &mut self,
+        line: &str,
+        ctrl: &mut dyn RouterControl,
+        out: &mut ShellOutput,
+    ) -> ShellAction {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return ShellAction::Continue;
+        }
+        if self.config_mode {
+            self.execute_config_line(trimmed, ctrl, out)
+        } else {
+            self.execute_operational_line(trimmed, ctrl, out)
+        }
+    }
+
+    fn execute_operational_line(
+        &mut self,
+        line: &str,
+        ctrl: &mut dyn RouterControl,
+        out: &mut ShellOutput,
+    ) -> ShellAction {
+        let mut tokens = line.split_whitespace();
+        let Some(command) = tokens.next() else {
+            return ShellAction::Continue;
+        };
+
+        if command.eq_ignore_ascii_case("configure") || command.eq_ignore_ascii_case("edit") {
+            self.enter_config_mode(out);
+            ShellAction::Continue
+        } else if command.eq_ignore_ascii_case("show") {
+            self.handle_operational_show(&mut tokens, ctrl, out);
+            ShellAction::Continue
+        } else if command.eq_ignore_ascii_case("tunnel") {
+            match tokens.next() {
+                Some(sub) if sub.eq_ignore_ascii_case("show") => {
+                    delegate_router_command("tunnel show", ctrl, out)
+                }
+                Some(sub) => {
+                    let _ = writeln!(out, "Unknown tunnel subcommand: {}", sub);
+                }
+                None => {
+                    let _ = writeln!(out, "Usage: tunnel show");
+                }
+            }
+            ShellAction::Continue
+        } else if command.eq_ignore_ascii_case("ping") {
+            self.handle_ping(&mut tokens, ctrl, out);
+            ShellAction::Continue
+        } else if command.eq_ignore_ascii_case("stats") {
+            delegate_router_command("stats", ctrl, out);
+            ShellAction::Continue
+        } else if command.eq_ignore_ascii_case("bench") {
+            self.handle_bench(&mut tokens, ctrl, out);
+            ShellAction::Continue
+        } else if command.eq_ignore_ascii_case("request") {
+            self.handle_request(&mut tokens, ctrl, out)
+        } else if command.eq_ignore_ascii_case("help") || command == "?" {
+            write_operational_help(out);
+            ShellAction::Continue
+        } else if command.eq_ignore_ascii_case("exit") || command.eq_ignore_ascii_case("quit") {
+            let _ = writeln!(out, "Goodbye.");
+            ShellAction::ExitSession
+        } else if command.eq_ignore_ascii_case("shutdown")
+            || command.eq_ignore_ascii_case("poweroff")
+        {
+            let _ = writeln!(out, "Shutting down...");
+            ShellAction::Shutdown
+        } else {
+            let _ = writeln!(
+                out,
+                "Unknown command: {} (type 'help' for available commands)",
+                command
+            );
+            ShellAction::Continue
+        }
+    }
+
+    fn enter_config_mode(&mut self, out: &mut ShellOutput) {
+        self.config_mode = true;
+        self.hierarchy.fill(0);
+        self.hierarchy_len = 0;
+        let _ = writeln!(out, "Entering configuration mode");
+    }
+
+    fn handle_operational_show<'a, I: Iterator<Item = &'a str>>(
+        &self,
+        tokens: &mut I,
+        ctrl: &mut dyn RouterControl,
+        out: &mut ShellOutput,
+    ) {
+        let Some(sub) = tokens.next() else {
+            let _ = writeln!(
+                out,
+                "Usage: show <configuration|status|interfaces|ethernet-switching table|arp|ipv6 neighbors|route|tunnels|system statistics>"
+            );
+            return;
+        };
+        if sub.eq_ignore_ascii_case("configuration") || sub.eq_ignore_ascii_case("config") {
+            let rest: [&str; MAX_TOKENS] = collect_remaining(tokens);
+            let rest_len = token_len(&rest);
+            match parse_show_mode(&rest[..rest_len]) {
+                Ok(ShowMode::Brace) => {
+                    let _ = self.active.write_hierarchical(out);
+                }
+                Ok(ShowMode::Set) => {
+                    let _ = self.active.write_set(out);
+                }
+                Ok(ShowMode::Compare) => {
+                    let _ = self.active.write_diff(&self.candidate, out);
+                }
+                Err(msg) => {
+                    let _ = writeln!(out, "{}", msg);
+                }
+            }
+            return;
+        }
+        if sub.eq_ignore_ascii_case("status") {
+            delegate_router_command("show status", ctrl, out);
+        } else if sub.eq_ignore_ascii_case("interfaces") || sub.eq_ignore_ascii_case("if") {
+            delegate_router_command("show interfaces", ctrl, out);
+        } else if sub.eq_ignore_ascii_case("ethernet-switching") {
+            match tokens.next() {
+                Some(next) if next.eq_ignore_ascii_case("table") => {
+                    delegate_router_command("show mac", ctrl, out);
+                }
+                _ => {
+                    let _ = writeln!(out, "Usage: show ethernet-switching table");
+                }
+            }
+        } else if sub.eq_ignore_ascii_case("mac") {
+            delegate_router_command("show mac", ctrl, out);
+        } else if sub.eq_ignore_ascii_case("arp") {
+            delegate_router_command("show arp", ctrl, out);
+        } else if sub.eq_ignore_ascii_case("ipv6") {
+            match tokens.next() {
+                Some(next)
+                    if next.eq_ignore_ascii_case("neighbors") =>
+                {
+                    delegate_router_command("show ndp", ctrl, out);
+                }
+                _ => {
+                    let _ = writeln!(out, "Usage: show ipv6 neighbors");
+                }
+            }
+        } else if sub.eq_ignore_ascii_case("ndp") {
+            delegate_router_command("show ndp", ctrl, out);
+        } else if sub.eq_ignore_ascii_case("route") || sub.eq_ignore_ascii_case("routes") {
+            delegate_router_command("show route", ctrl, out);
+        } else if sub.eq_ignore_ascii_case("tunnels") || sub.eq_ignore_ascii_case("tunnel") {
+            delegate_router_command("tunnel show", ctrl, out);
+        } else if sub.eq_ignore_ascii_case("system") {
+            match tokens.next() {
+                Some(next) if next.eq_ignore_ascii_case("statistics") => {
+                    delegate_router_command("stats", ctrl, out);
+                }
+                _ => {
+                    let _ = writeln!(out, "Usage: show system statistics");
+                }
+            }
+        } else {
+            let _ = writeln!(out, "Unknown show subcommand: {}", sub);
+        }
+    }
+
+    fn handle_ping<'a, I: Iterator<Item = &'a str>>(
+        &self,
+        tokens: &mut I,
+        ctrl: &mut dyn RouterControl,
+        out: &mut ShellOutput,
+    ) {
+        let Some(addr_str) = tokens.next() else {
+            let _ = writeln!(out, "Usage: ping <ipv4|ipv6> [count <n> | <n>]");
+            return;
+        };
+        let mut count = DEFAULT_PING_COUNT;
+        if let Some(mut token) = tokens.next() {
+            if token.eq_ignore_ascii_case("count") {
+                let Some(next) = tokens.next() else {
+                    let _ = writeln!(out, "Missing ping count");
+                    return;
+                };
+                token = next;
+            }
+            match token.parse::<u16>() {
+                Ok(value) => count = value.min(MAX_PING_COUNT),
+                Err(_) => {
+                    let _ = writeln!(out, "Invalid ping count: {}", token);
+                    return;
+                }
+            }
+        }
+        if addr_str.contains(':') {
+            let Some(dst) = parse_ipv6(addr_str) else {
+                let _ = writeln!(out, "Invalid IPv6 address: {}", addr_str);
+                return;
+            };
+            ctrl.ping_v6(dst, count, out);
+        } else {
+            let Some(dst) = parse_ipv4(addr_str) else {
+                let _ = writeln!(out, "Invalid IPv4 address: {}", addr_str);
+                return;
+            };
+            ctrl.ping_v4(dst, count, out);
+        }
+    }
+
+    fn handle_bench<'a, I: Iterator<Item = &'a str>>(
+        &self,
+        tokens: &mut I,
+        ctrl: &mut dyn RouterControl,
+        out: &mut ShellOutput,
+    ) {
+        let packets = match tokens.next() {
+            Some(value) => match value.parse::<usize>() {
+                Ok(packets) => packets,
+                Err(_) => {
+                    let _ = writeln!(out, "Invalid packet count: {}", value);
+                    return;
+                }
+            },
+            None => DEFAULT_BENCH_PACKETS,
+        };
+        ctrl.run_bench(packets, out);
+    }
+
+    fn handle_request<'a, I: Iterator<Item = &'a str>>(
+        &mut self,
+        tokens: &mut I,
+        ctrl: &mut dyn RouterControl,
+        out: &mut ShellOutput,
+    ) -> ShellAction {
+        let Some(system) = tokens.next() else {
+            let _ = writeln!(out, "Usage: request system <bench [packets]|power-off>");
+            return ShellAction::Continue;
+        };
+        if !system.eq_ignore_ascii_case("system") {
+            let _ = writeln!(out, "Unknown request target: {}", system);
+            return ShellAction::Continue;
+        }
+        let Some(action) = tokens.next() else {
+            let _ = writeln!(out, "Usage: request system <bench [packets]|power-off>");
+            return ShellAction::Continue;
+        };
+        if action.eq_ignore_ascii_case("bench") {
+            self.handle_bench(tokens, ctrl, out);
+            ShellAction::Continue
+        } else if action.eq_ignore_ascii_case("power-off") {
+            let _ = writeln!(out, "Shutting down...");
+            ShellAction::Shutdown
+        } else {
+            let _ = writeln!(out, "Unknown request system action: {}", action);
+            ShellAction::Continue
+        }
+    }
+
+    fn execute_config_line(
+        &mut self,
+        line: &str,
+        ctrl: &mut dyn RouterControl,
+        out: &mut ShellOutput,
+    ) -> ShellAction {
+        let mut tokens = line.split_whitespace();
+        let Some(command) = tokens.next() else {
+            return ShellAction::Continue;
+        };
+        let rest = line[command.len()..].trim_start();
+
+        if command.eq_ignore_ascii_case("set") {
+            self.handle_config_set(rest, out);
+        } else if command.eq_ignore_ascii_case("delete") {
+            self.handle_config_delete(rest, out);
+        } else if command.eq_ignore_ascii_case("edit") {
+            if rest.is_empty() {
+                let _ = self.set_hierarchy("");
+            } else if !self.push_hierarchy(rest) {
+                let _ = writeln!(out, "error: configuration hierarchy path too long");
+            }
+        } else if command.eq_ignore_ascii_case("up") {
+            self.pop_hierarchy();
+        } else if command.eq_ignore_ascii_case("top") {
+            self.set_hierarchy("");
+        } else if command.eq_ignore_ascii_case("show") {
+            let rest_tokens: [&str; MAX_TOKENS] = collect_remaining(&mut tokens);
+            match parse_show_mode(&rest_tokens[..token_len(&rest_tokens)]) {
+                Ok(ShowMode::Brace) => {
+                    let _ = self.candidate.write_hierarchical(out);
+                }
+                Ok(ShowMode::Set) => {
+                    let _ = self.candidate.write_set(out);
+                }
+                Ok(ShowMode::Compare) => {
+                    let _ = self.active.write_diff(&self.candidate, out);
+                }
+                Err(msg) => {
+                    let _ = writeln!(out, "{}", msg);
+                }
+            }
+        } else if command.eq_ignore_ascii_case("commit") {
+            let sub = tokens.next();
+            match sub {
+                Some(arg) if arg.eq_ignore_ascii_case("check") => {
+                    match self.candidate.validate() {
+                        Ok(()) => {
+                            let _ = writeln!(out, "configuration check succeeds");
+                        }
+                        Err(err) => {
+                            let _ = writeln!(out, "error: {}\nconfiguration check fails", err);
+                        }
+                    }
+                }
+                Some(arg) if arg.eq_ignore_ascii_case("and-quit") => {
+                    if self.commit_candidate(ctrl, out) {
+                        self.config_mode = false;
+                        self.set_hierarchy("");
+                    }
+                }
+                None => {
+                    self.commit_candidate(ctrl, out);
+                }
+                Some(arg) => {
+                    let _ = writeln!(out, "Unknown commit option: {}", arg);
+                }
+            }
+        } else if command.eq_ignore_ascii_case("rollback") {
+            match tokens.next() {
+                None => self.rollback(out),
+                Some(arg) if arg == "0" => self.rollback(out),
+                Some(arg) => {
+                    let _ = writeln!(out, "error: only rollback 0 is supported (got {})", arg);
+                }
+            }
+        } else if command.eq_ignore_ascii_case("run") {
+            if rest.is_empty() {
+                let _ = writeln!(out, "Usage: run <operational-command>");
+            } else {
+                return self.execute_operational_line(rest, ctrl, out);
+            }
+        } else if command.eq_ignore_ascii_case("exit")
+            || command.eq_ignore_ascii_case("quit")
+            || (command.eq_ignore_ascii_case("exit configuration-mode"))
+        {
+            let suppress_warning = command.eq_ignore_ascii_case("exit")
+                && rest.eq_ignore_ascii_case("configuration-mode");
+            if self.candidate != self.active && !suppress_warning {
+                let _ = writeln!(
+                    out,
+                    "Warning: uncommitted configuration changes discarded"
+                );
+            }
+            self.config_mode = false;
+            self.set_hierarchy("");
+        } else if command.eq_ignore_ascii_case("help") || command == "?" {
+            write_config_help(out);
+        } else {
+            let _ = writeln!(
+                out,
+                "Unknown command: {} (type 'help' for available commands)",
+                command
+            );
+        }
+        ShellAction::Continue
+    }
+
+    fn push_hierarchy(&mut self, path: &str) -> bool {
+        let current = self.hierarchy_str();
+        let mut buf = [0u8; HIERARCHY_CAPACITY];
+        let mut len = 0usize;
+        if !current.is_empty() {
+            let bytes = current.as_bytes();
+            if bytes.len() > HIERARCHY_CAPACITY {
+                return false;
+            }
+            buf[..bytes.len()].copy_from_slice(bytes);
+            len = bytes.len();
+        }
+        for token in path.split_whitespace() {
+            if len > 0 {
+                if len + 1 > HIERARCHY_CAPACITY {
+                    return false;
+                }
+                buf[len] = b' ';
+                len += 1;
+            }
+            let bytes = token.as_bytes();
+            if len + bytes.len() > HIERARCHY_CAPACITY {
+                return false;
+            }
+            buf[len..len + bytes.len()].copy_from_slice(bytes);
+            len += bytes.len();
+        }
+        self.hierarchy = buf;
+        self.hierarchy_len = len;
+        true
+    }
+
+    fn pop_hierarchy(&mut self) {
+        let current = self.hierarchy_str();
+        let trimmed = current.trim_end();
+        if let Some(pos) = trimmed.rfind(' ') {
+            let new_len = pos;
+            let mut buf = self.hierarchy;
+            buf[new_len..].fill(0);
+            self.hierarchy = buf;
+            self.hierarchy_len = new_len;
+        } else {
+            self.hierarchy.fill(0);
+            self.hierarchy_len = 0;
+        }
+    }
+
+    fn handle_config_set(&mut self, rest: &str, out: &mut ShellOutput) {
+        let mut hbuf = [0u8; HIERARCHY_CAPACITY];
+        let hlen = self.hierarchy_len.min(HIERARCHY_CAPACITY);
+        hbuf[..hlen].copy_from_slice(&self.hierarchy[..hlen]);
+        let hstr = core::str::from_utf8(&hbuf[..hlen]).unwrap_or("");
+
+        let mut tokens: [&str; MAX_TOKENS] = [""; MAX_TOKENS];
+        let mut count = 0usize;
+        for tok in hstr.split_whitespace().chain(rest.split_whitespace()) {
+            if count >= MAX_TOKENS {
+                let _ = writeln!(out, "error: command has too many tokens");
+                return;
+            }
+            tokens[count] = tok;
+            count += 1;
+        }
+        if count == 0 {
+            let _ = writeln!(out, "Usage: set <path>");
+            return;
+        }
+        match apply_set(&mut self.candidate, &tokens[..count]) {
+            Ok(()) => {}
+            Err(msg) => {
+                let _ = writeln!(out, "error: {}", msg);
+            }
+        }
+    }
+
+    fn handle_config_delete(&mut self, rest: &str, out: &mut ShellOutput) {
+        let mut hbuf = [0u8; HIERARCHY_CAPACITY];
+        let hlen = self.hierarchy_len.min(HIERARCHY_CAPACITY);
+        hbuf[..hlen].copy_from_slice(&self.hierarchy[..hlen]);
+        let hstr = core::str::from_utf8(&hbuf[..hlen]).unwrap_or("");
+
+        let mut tokens: [&str; MAX_TOKENS] = [""; MAX_TOKENS];
+        let mut count = 0usize;
+        for tok in hstr.split_whitespace().chain(rest.split_whitespace()) {
+            if count >= MAX_TOKENS {
+                let _ = writeln!(out, "error: command has too many tokens");
+                return;
+            }
+            tokens[count] = tok;
+            count += 1;
+        }
+        if count == 0 {
+            let _ = writeln!(out, "Usage: delete <path>");
+            return;
+        }
+        match apply_delete(&mut self.candidate, &tokens[..count]) {
+            Ok(()) => {}
+            Err(msg) => {
+                let _ = writeln!(out, "error: {}", msg);
+            }
+        }
+    }
+
+    fn commit_candidate(&mut self, ctrl: &mut dyn RouterControl, out: &mut ShellOutput) -> bool {
+        if let Err(err) = self.candidate.validate() {
+            let _ = writeln!(out, "error: {}\ncommit failed", err);
+            return false;
+        }
+        if let Err(err) = apply_route_diff(&self.active, &self.candidate, ctrl) {
+            let _ = writeln!(out, "error: commit failed: {}", err);
+            return false;
+        }
+        self.active = self.candidate;
+        let _ = writeln!(out, "commit complete");
+        true
+    }
+
+    fn rollback(&mut self, out: &mut ShellOutput) {
+        self.candidate = self.active;
+        let _ = writeln!(out, "rollback complete");
+    }
+}
+
+impl Default for JunosShell {
+    fn default() -> Self {
+        Self::new(true)
+    }
+}
+
+fn collect_remaining<'a, I: Iterator<Item = &'a str>>(
+    tokens: &mut I,
+) -> [&'a str; MAX_TOKENS] {
+    let mut out = [""; MAX_TOKENS];
+    let mut count = 0usize;
+    for tok in tokens.by_ref() {
+        if count < MAX_TOKENS {
+            out[count] = tok;
+            count += 1;
+        }
+    }
+    out
+}
+
+fn token_len(tokens: &[&str]) -> usize {
+    let mut len = tokens.len();
+    while len > 0 && tokens[len - 1].is_empty() {
+        len -= 1;
+    }
+    len
+}
+
+fn parse_show_mode(tokens: &[&str]) -> Result<ShowMode, &'static str> {
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        if tok.eq_ignore_ascii_case("configuration") || tok.eq_ignore_ascii_case("config") {
+            i += 1;
+            continue;
+        }
+        if tok == "|" {
+            let Some(next) = tokens.get(i + 1) else {
+                return Err("error: incomplete pipe command");
+            };
+            if next.eq_ignore_ascii_case("compare") {
+                return Ok(ShowMode::Compare);
+            }
+            if next.eq_ignore_ascii_case("display") {
+                let Some(what) = tokens.get(i + 2) else {
+                    return Err("error: incomplete display pipe");
+                };
+                if what.eq_ignore_ascii_case("set") {
+                    return Ok(ShowMode::Set);
+                }
+                return Err("error: unsupported display format");
+            }
+            return Err("error: unsupported pipe command");
+        }
+        return Err("error: unsupported show argument");
+    }
+    Ok(ShowMode::Brace)
+}
+
+fn delegate_router_command(
+    command: &str,
+    ctrl: &mut dyn RouterControl,
+    out: &mut ShellOutput,
+) {
+    let mut shell = RouterShell::new(false);
+    let _ = shell.execute_line(command, ctrl, out);
+}
+
+fn find_interface_index(cfg: &JunosConfig, name: &str) -> Option<usize> {
+    cfg.interfaces
+        .iter()
+        .position(|iface| iface.valid && iface.name() == name)
+}
+
+fn ensure_interface<'a>(
+    cfg: &'a mut JunosConfig,
+    name: &str,
+) -> Result<&'a mut InterfaceConfig, &'static str> {
+    if let Some(index) = find_interface_index(cfg, name) {
+        return Ok(&mut cfg.interfaces[index]);
+    }
+    if name.is_empty() || name.len() > NAME_CAPACITY {
+        return Err("invalid interface name");
+    }
+    if let Some(index) = cfg.interfaces.iter().position(|iface| !iface.valid) {
+        let mut iface = InterfaceConfig::EMPTY;
+        if !iface.set_name(name) {
+            return Err("invalid interface name");
+        }
+        iface.valid = true;
+        cfg.interfaces[index] = iface;
+        return Ok(&mut cfg.interfaces[index]);
+    }
+    Err("interface table full")
+}
+
+fn apply_set(cfg: &mut JunosConfig, tokens: &[&str]) -> Result<(), &'static str> {
+    if tokens.is_empty() {
+        return Err("empty set path");
+    }
+    if tokens[0].eq_ignore_ascii_case("system") {
+        if tokens.len() == 3 && tokens[1].eq_ignore_ascii_case("host-name") {
+            if !cfg.set_host_name(tokens[2]) {
+                return Err("invalid host-name");
+            }
+            return Ok(());
+        }
+        return Err("unsupported system configuration");
+    }
+
+    if tokens[0].eq_ignore_ascii_case("security") {
+        if tokens.len() == 6
+            && tokens[1].eq_ignore_ascii_case("flow")
+            && tokens[2].eq_ignore_ascii_case("tcp-mss")
+            && tokens[3].eq_ignore_ascii_case("all-tcp")
+            && tokens[4].eq_ignore_ascii_case("mss")
+        {
+            let mss = tokens[5].parse::<u16>().map_err(|_| "invalid tcp mss")?;
+            if mss == 0 {
+                return Err("invalid tcp mss");
+            }
+            cfg.tcp_mss = mss;
+            return Ok(());
+        }
+        return Err("unsupported security configuration");
+    }
+
+    if tokens[0].eq_ignore_ascii_case("interfaces") {
+        if tokens.len() < 2 {
+            return Err("missing interface name");
+        }
+        let name = tokens[1];
+
+        if tokens.len() >= 4
+            && tokens[2].eq_ignore_ascii_case("tunnel")
+            && tokens[3].eq_ignore_ascii_case("type")
+        {
+            return apply_set_tunnel(cfg, name, tokens);
+        }
+
+        if tokens.len() == 8
+            && tokens[2].eq_ignore_ascii_case("unit")
+            && tokens[3] == "0"
+            && tokens[4].eq_ignore_ascii_case("family")
+        {
+            if tokens[5].eq_ignore_ascii_case("inet")
+                && tokens[6].eq_ignore_ascii_case("address")
+            {
+                let cidr = parse_ipv4_cidr(tokens[7]).ok_or("invalid IPv4 CIDR")?;
+                let iface = ensure_interface(cfg, name)?;
+                iface.ipv4 = Some(cidr);
+                return Ok(());
+            }
+            if tokens[5].eq_ignore_ascii_case("inet6")
+                && tokens[6].eq_ignore_ascii_case("address")
+            {
+                let cidr = parse_ipv6_cidr(tokens[7]).ok_or("invalid IPv6 CIDR")?;
+                let iface = ensure_interface(cfg, name)?;
+                iface.ipv6 = Some(cidr);
+                return Ok(());
+            }
+        }
+        return Err("unsupported interface configuration");
+    }
+
+    if tokens[0].eq_ignore_ascii_case("routing-options") {
+        if tokens.len() >= 5
+            && tokens[1].eq_ignore_ascii_case("static")
+            && tokens[2].eq_ignore_ascii_case("route")
+        {
+            let cidr = parse_ipv4_cidr(tokens[3]).ok_or("invalid IPv4 CIDR")?;
+            if tokens.len() < 6 || !tokens[4].eq_ignore_ascii_case("next-hop") {
+                return Err("missing next-hop");
+            }
+            let next_hop = parse_ipv4(tokens[5]).ok_or("invalid IPv4 next-hop")?;
+            let mut metric = 0u16;
+            let mut i = 6usize;
+            while i < tokens.len() {
+                if tokens[i].eq_ignore_ascii_case("metric") {
+                    let Some(value) = tokens.get(i + 1) else {
+                        return Err("missing metric value");
+                    };
+                    metric = value.parse::<u16>().map_err(|_| "invalid metric")?;
+                    i += 2;
+                } else {
+                    return Err("unknown static route option");
+                }
+            }
+            upsert_static_v4(cfg, (cidr, next_hop, PortId(0), metric))?;
+            return Ok(());
+        }
+        if tokens.len() >= 8
+            && tokens[1].eq_ignore_ascii_case("rib")
+            && tokens[2].eq_ignore_ascii_case("inet6.0")
+            && tokens[3].eq_ignore_ascii_case("static")
+            && tokens[4].eq_ignore_ascii_case("route")
+        {
+            let cidr = parse_ipv6_cidr(tokens[5]).ok_or("invalid IPv6 CIDR")?;
+            if tokens.len() < 8 || !tokens[6].eq_ignore_ascii_case("next-hop") {
+                return Err("missing next-hop");
+            }
+            let next_hop = parse_ipv6(tokens[7]).ok_or("invalid IPv6 next-hop")?;
+            let mut metric = 0u16;
+            let mut i = 8usize;
+            while i < tokens.len() {
+                if tokens[i].eq_ignore_ascii_case("metric") {
+                    let Some(value) = tokens.get(i + 1) else {
+                        return Err("missing metric value");
+                    };
+                    metric = value.parse::<u16>().map_err(|_| "invalid metric")?;
+                    i += 2;
+                } else {
+                    return Err("unknown static route option");
+                }
+            }
+            upsert_static_v6(cfg, (cidr, next_hop, PortId(0), metric))?;
+            return Ok(());
+        }
+        return Err("unsupported routing-options configuration");
+    }
+    Err("unsupported configuration path")
+}
+
+fn apply_set_tunnel(
+    cfg: &mut JunosConfig,
+    name: &str,
+    tokens: &[&str],
+) -> Result<(), &'static str> {
+    if tokens.len() < 5 {
+        return Err("incomplete tunnel configuration");
+    }
+    let kind_name = tokens[4];
+    let mut stanza = TunnelStanza::EMPTY;
+    stanza.valid = true;
+    if !stanza.set_name(name) {
+        return Err("invalid tunnel name");
+    }
+    let mut local_set = false;
+    let mut remote_set = false;
+
+    match kind_name {
+        k if k.eq_ignore_ascii_case("etherip-v6") => {
+            stanza.kind = TunnelKind::EtherIpV6;
+            stanza.mtu = DEFAULT_ETHERIP_MTU;
+            stanza.dst_port = 0;
+        }
+        k if k.eq_ignore_ascii_case("vxlan") => {
+            stanza.kind = TunnelKind::Vxlan;
+            stanza.mtu = DEFAULT_VXLAN_MTU;
+            stanza.dst_port = DEFAULT_VXLAN_PORT;
+        }
+        _ => return Err("unknown tunnel type"),
+    }
+
+    let mut i = 5usize;
+    while i < tokens.len() {
+        if tokens[i].eq_ignore_ascii_case("vni") {
+                let Some(value) = tokens.get(i + 1) else {
+                    return Err("missing vni value");
+                };
+                stanza.vni = value.parse::<u32>().map_err(|_| "invalid vni")?;
+                i += 2;
+        } else if tokens[i].eq_ignore_ascii_case("local") {
+                let Some(value) = tokens.get(i + 1) else {
+                    return Err("missing local endpoint");
+                };
+                if stanza.kind == TunnelKind::EtherIpV6 {
+                    stanza.local_v6 = Some(parse_ipv6(value).ok_or("invalid IPv6 local")?);
+                    stanza.local_v4 = None;
+                } else if let Some(v6) = parse_ipv6(value) {
+                    stanza.local_v6 = Some(v6);
+                    stanza.local_v4 = None;
+                } else {
+                    stanza.local_v4 = Some(parse_ipv4(value).ok_or("invalid local address")?);
+                    stanza.local_v6 = None;
+                }
+                local_set = true;
+                i += 2;
+        } else if tokens[i].eq_ignore_ascii_case("remote") {
+                let Some(value) = tokens.get(i + 1) else {
+                    return Err("missing remote endpoint");
+                };
+                if stanza.kind == TunnelKind::EtherIpV6 {
+                    stanza.remote_v6 = Some(parse_ipv6(value).ok_or("invalid IPv6 remote")?);
+                    stanza.remote_v4 = None;
+                } else if let Some(v6) = parse_ipv6(value) {
+                    stanza.remote_v6 = Some(v6);
+                    stanza.remote_v4 = None;
+                } else {
+                    stanza.remote_v4 = Some(parse_ipv4(value).ok_or("invalid remote address")?);
+                    stanza.remote_v6 = None;
+                }
+                remote_set = true;
+                i += 2;
+        } else if tokens[i].eq_ignore_ascii_case("port") {
+                let Some(value) = tokens.get(i + 1) else {
+                    return Err("missing port value");
+                };
+                stanza.dst_port = value.parse::<u16>().map_err(|_| "invalid port")?;
+                i += 2;
+        } else if tokens[i].eq_ignore_ascii_case("mtu") {
+                let Some(value) = tokens.get(i + 1) else {
+                    return Err("missing mtu value");
+                };
+                stanza.mtu = value.parse::<usize>().map_err(|_| "invalid mtu")?;
+                if stanza.mtu == 0 {
+                    return Err("invalid mtu");
+                }
+                i += 2;
+        } else {
+            return Err("unknown tunnel option");
+        }
+    }
+    if !local_set || !remote_set {
+        return Err("tunnel requires local and remote");
+    }
+    if stanza.kind == TunnelKind::Vxlan {
+        let v4_ok = stanza.local_v4.is_some() && stanza.remote_v4.is_some();
+        let v6_ok = stanza.local_v6.is_some() && stanza.remote_v6.is_some();
+        if !v4_ok && !v6_ok {
+            return Err("vxlan local and remote must use same address family");
+        }
+    }
+    upsert_tunnel(cfg, stanza)
+}
+
+fn upsert_tunnel(cfg: &mut JunosConfig, stanza: TunnelStanza) -> Result<(), &'static str> {
+    if let Some(index) = cfg
+        .tunnels
+        .iter()
+        .position(|tunnel| tunnel.valid && tunnel.name() == stanza.name())
+    {
+        cfg.tunnels[index] = stanza;
+        return Ok(());
+    }
+    if let Some(index) = cfg.tunnels.iter().position(|tunnel| !tunnel.valid) {
+        cfg.tunnels[index] = stanza;
+        return Ok(());
+    }
+    Err("tunnel table full")
+}
+
+fn upsert_static_v4(cfg: &mut JunosConfig, route: StaticRouteV4) -> Result<(), &'static str> {
+    for existing in cfg
+        .static_routes_v4
+        .iter_mut()
+        .take(cfg.static_routes_v4_len)
+    {
+        if existing.0 == route.0 {
+            *existing = route;
+            return Ok(());
+        }
+    }
+    if cfg.static_routes_v4_len >= MAX_JUNOS_STATIC_V4 {
+        return Err("IPv4 static route table full");
+    }
+    cfg.static_routes_v4[cfg.static_routes_v4_len] = route;
+    cfg.static_routes_v4_len += 1;
+    Ok(())
+}
+
+fn upsert_static_v6(cfg: &mut JunosConfig, route: StaticRouteV6) -> Result<(), &'static str> {
+    for existing in cfg
+        .static_routes_v6
+        .iter_mut()
+        .take(cfg.static_routes_v6_len)
+    {
+        if existing.0 == route.0 {
+            *existing = route;
+            return Ok(());
+        }
+    }
+    if cfg.static_routes_v6_len >= MAX_JUNOS_STATIC_V6 {
+        return Err("IPv6 static route table full");
+    }
+    cfg.static_routes_v6[cfg.static_routes_v6_len] = route;
+    cfg.static_routes_v6_len += 1;
+    Ok(())
+}
+
+fn apply_delete(cfg: &mut JunosConfig, tokens: &[&str]) -> Result<(), &'static str> {
+    if tokens.is_empty() {
+        return Err("empty delete path");
+    }
+    if tokens[0].eq_ignore_ascii_case("system") {
+        if tokens.len() >= 2 && tokens[1].eq_ignore_ascii_case("host-name") {
+            cfg.set_host_name(DEFAULT_HOST_NAME);
+            return Ok(());
+        }
+        return Err("unsupported system delete");
+    }
+    if tokens[0].eq_ignore_ascii_case("security") {
+        if tokens.len() >= 2
+            && tokens[1].eq_ignore_ascii_case("flow")
+            && tokens.iter().any(|t| t.eq_ignore_ascii_case("tcp-mss"))
+        {
+            cfg.tcp_mss = DEFAULT_TCP_MSS;
+            return Ok(());
+        }
+        return Err("unsupported security delete");
+    }
+    if tokens[0].eq_ignore_ascii_case("interfaces") {
+        if tokens.len() < 2 {
+            return Err("missing interface name");
+        }
+        let name = tokens[1];
+        let is_tunnel = tokens
+            .iter()
+            .skip(2)
+            .any(|t| t.eq_ignore_ascii_case("tunnel"));
+        if is_tunnel {
+            if let Some(index) = cfg
+                .tunnels
+                .iter()
+                .position(|tunnel| tunnel.valid && tunnel.name() == name)
+            {
+                cfg.tunnels[index] = TunnelStanza::EMPTY;
+                return Ok(());
+            }
+            return Err("tunnel not found");
+        }
+        let mut clear_v4 = false;
+        let mut clear_v6 = false;
+        let mut clear_all = true;
+        for token in tokens.iter().skip(2) {
+            if token.eq_ignore_ascii_case("inet") {
+                clear_v4 = true;
+                clear_all = false;
+            } else if token.eq_ignore_ascii_case("inet6") {
+                clear_v6 = true;
+                clear_all = false;
+            } else if token.eq_ignore_ascii_case("family")
+                || token.eq_ignore_ascii_case("unit")
+                || token.eq_ignore_ascii_case("address")
+                || *token == "0"
+            {
+                // Standard path words.
+            } else if token.starts_with("inet") {
+                // Handled above.
+            }
+        }
+        if let Some(index) = find_interface_index(cfg, name) {
+            if clear_all {
+                cfg.interfaces[index] = InterfaceConfig::EMPTY;
+                if let Some(tindex) = cfg
+                    .tunnels
+                    .iter()
+                    .position(|tunnel| tunnel.valid && tunnel.name() == name)
+                {
+                    cfg.tunnels[tindex] = TunnelStanza::EMPTY;
+                }
+            } else {
+                if clear_v4 {
+                    cfg.interfaces[index].ipv4 = None;
+                }
+                if clear_v6 {
+                    cfg.interfaces[index].ipv6 = None;
+                }
+                if cfg.interfaces[index].ipv4.is_none() && cfg.interfaces[index].ipv6.is_none() {
+                    cfg.interfaces[index] = InterfaceConfig::EMPTY;
+                }
+            }
+            return Ok(());
+        }
+        if let Some(tindex) = cfg
+            .tunnels
+            .iter()
+            .position(|tunnel| tunnel.valid && tunnel.name() == name)
+        {
+            cfg.tunnels[tindex] = TunnelStanza::EMPTY;
+            return Ok(());
+        }
+        return Err("interface not found");
+    }
+    if tokens[0].eq_ignore_ascii_case("routing-options") {
+        if tokens.len() >= 4
+            && tokens[1].eq_ignore_ascii_case("static")
+            && tokens[2].eq_ignore_ascii_case("route")
+        {
+            let cidr = parse_ipv4_cidr(tokens[3]).ok_or("invalid IPv4 CIDR")?;
+            return delete_static_v4(cfg, cidr);
+        }
+        if tokens.len() >= 6
+            && tokens[1].eq_ignore_ascii_case("rib")
+            && tokens[2].eq_ignore_ascii_case("inet6.0")
+            && tokens[3].eq_ignore_ascii_case("static")
+            && tokens[4].eq_ignore_ascii_case("route")
+        {
+            let cidr = parse_ipv6_cidr(tokens[5]).ok_or("invalid IPv6 CIDR")?;
+            return delete_static_v6(cfg, cidr);
+        }
+        return Err("unsupported routing-options delete");
+    }
+    Err("unsupported delete path")
+}
+
+fn delete_static_v4(cfg: &mut JunosConfig, cidr: Ipv4Cidr) -> Result<(), &'static str> {
+    let len = cfg.static_routes_v4_len;
+    let Some(index) = cfg.static_routes_v4[..len]
+        .iter()
+        .position(|route| route.0 == cidr)
+    else {
+        return Err("IPv4 static route not found");
+    };
+    for i in index..len - 1 {
+        cfg.static_routes_v4[i] = cfg.static_routes_v4[i + 1];
+    }
+    cfg.static_routes_v4[len - 1] = EMPTY_STATIC_V4;
+    cfg.static_routes_v4_len -= 1;
+    Ok(())
+}
+
+fn delete_static_v6(cfg: &mut JunosConfig, cidr: Ipv6Cidr) -> Result<(), &'static str> {
+    let len = cfg.static_routes_v6_len;
+    let Some(index) = cfg.static_routes_v6[..len]
+        .iter()
+        .position(|route| route.0 == cidr)
+    else {
+        return Err("IPv6 static route not found");
+    };
+    for i in index..len - 1 {
+        cfg.static_routes_v6[i] = cfg.static_routes_v6[i + 1];
+    }
+    cfg.static_routes_v6[len - 1] = EMPTY_STATIC_V6;
+    cfg.static_routes_v6_len -= 1;
+    Ok(())
+}
+
+fn apply_route_diff(
+    active: &JunosConfig,
+    candidate: &JunosConfig,
+    ctrl: &mut dyn RouterControl,
+) -> Result<(), &'static str> {
+    // Remove IPv4 routes that disappeared or changed.
+    for old in active.static_routes_v4.iter().take(active.static_routes_v4_len) {
+        let same = candidate.static_routes_v4[..candidate.static_routes_v4_len]
+            .iter()
+            .find(|new| new.0 == old.0);
+        match same {
+            Some(new) if new == old => {}
+            Some(_) => {
+                let _ = ctrl.del_route_v4(old.0);
+            }
+            None => {
+                let _ = ctrl.del_route_v4(old.0);
+            }
+        }
+    }
+    // Add new or changed IPv4 routes.
+    for new in candidate.static_routes_v4.iter().take(candidate.static_routes_v4_len) {
+        let unchanged = active.static_routes_v4[..active.static_routes_v4_len]
+            .iter()
+            .any(|old| old.0 == new.0 && old == new);
+        if !unchanged {
+            ctrl.add_route_v4(new.0, Some(new.1), new.2, new.3)
+                .map_err(|_| "failed to install IPv4 static route")?;
+        }
+    }
+
+    // Remove IPv6 routes that disappeared or changed.
+    for old in active.static_routes_v6.iter().take(active.static_routes_v6_len) {
+        let same = candidate.static_routes_v6[..candidate.static_routes_v6_len]
+            .iter()
+            .find(|new| new.0 == old.0);
+        match same {
+            Some(new) if new == old => {}
+            Some(_) => {
+                let _ = ctrl.del_route_v6(old.0);
+            }
+            None => {
+                let _ = ctrl.del_route_v6(old.0);
+            }
+        }
+    }
+    // Add new or changed IPv6 routes.
+    for new in candidate.static_routes_v6.iter().take(candidate.static_routes_v6_len) {
+        let unchanged = active.static_routes_v6[..active.static_routes_v6_len]
+            .iter()
+            .any(|old| old.0 == new.0 && old == new);
+        if !unchanged {
+            ctrl.add_route_v6(new.0, Some(new.1), new.2, new.3)
+                .map_err(|_| "failed to install IPv6 static route")?;
+        }
+    }
+    Ok(())
+}
+
+fn write_operational_help(out: &mut ShellOutput) {
+    let _ = write!(
+        out,
+        "Commands:\n\
+         \x20 help, ?                             Show this help\n\
+         \x20 configure | edit                    Enter configuration mode\n\
+         \x20 show configuration [| display set]  Show active configuration\n\
+         \x20 show status                         Show system status\n\
+         \x20 show interfaces                     Show network interfaces\n\
+         \x20 show ethernet-switching table       Show MAC address table (show mac)\n\
+         \x20 show arp                            Show ARP cache\n\
+         \x20 show ipv6 neighbors                Show NDP cache (show ndp)\n\
+         \x20 show route                          Show routing tables\n\
+         \x20 show tunnels                        Show tunnel configuration\n\
+         \x20 show system statistics              Show worker statistics (stats)\n\
+         \x20 ping <ipv4|ipv6> [count <n>|<n>]    Send ICMP echo requests\n\
+         \x20 request system bench [packets]      Run packet benchmark\n\
+         \x20 request system power-off            Shut down router\n\
+         \x20 exit | quit                         Close session\n"
+    );
+}
+
+fn write_config_help(out: &mut ShellOutput) {
+    let _ = write!(
+        out,
+        "Configuration commands:\n\
+         \x20 set <path> ...                 Set configuration statement\n\
+         \x20 delete <path> ...              Delete configuration statement\n\
+         \x20 edit <path>                    Enter configuration hierarchy\n\
+         \x20 up | top                       Move up / to top of hierarchy\n\
+         \x20 show [| display set | compare] Show candidate configuration/diff\n\
+         \x20 commit [check]                 Commit candidate configuration\n\
+         \x20 rollback [0]                   Discard candidate changes\n\
+         \x20 run <operational-command>      Run operational command\n\
+         \x20 exit | quit                    Return to operational mode\n"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bridge::FdbEntry;
+    use crate::etherip::EtherIpTunnelConfig;
+    use crate::pipeline::WorkerStats;
+    use crate::routing::{ArpEntry, NdpEntry, RouteV4, RouteV6};
+    use crate::shell::{InterfaceInfo, SystemStatus};
+    use crate::types::{MacAddr, RouterError};
+
+    struct MockControl {
+        status: SystemStatus,
+        interfaces: Vec<InterfaceInfo>,
+        fdb: Vec<FdbEntry>,
+        arp: Vec<ArpEntry>,
+        ndp: Vec<NdpEntry>,
+        routes4: Vec<RouteV4>,
+        routes6: Vec<RouteV6>,
+        tunnel: Option<(PortId, EtherIpTunnelConfig, usize, u16)>,
+        stats: Vec<WorkerStats>,
+        add_v4_calls: Vec<(Ipv4Cidr, Option<Ipv4Addr>, PortId, u16)>,
+        del_v4_calls: Vec<Ipv4Cidr>,
+        add_v6_calls: Vec<(Ipv6Cidr, Option<Ipv6Addr>, PortId, u16)>,
+        del_v6_calls: Vec<Ipv6Cidr>,
+        ping_v4_calls: Vec<(Ipv4Addr, u16)>,
+        ping_v6_calls: Vec<(Ipv6Addr, u16)>,
+        bench_calls: Vec<usize>,
+        fail_add: bool,
+    }
+
+    impl MockControl {
+        fn new() -> Self {
+            Self {
+                status: SystemStatus {
+                    online_cores: 4,
+                    uptime_ticks: 123_456,
+                    nic_count: 2,
+                    ssh_connected: true,
+                    ssh_authenticated: true,
+                },
+                interfaces: Vec::new(),
+                fdb: Vec::new(),
+                arp: Vec::new(),
+                ndp: Vec::new(),
+                routes4: Vec::new(),
+                routes6: Vec::new(),
+                tunnel: None,
+                stats: Vec::new(),
+                add_v4_calls: Vec::new(),
+                del_v4_calls: Vec::new(),
+                add_v6_calls: Vec::new(),
+                del_v6_calls: Vec::new(),
+                ping_v4_calls: Vec::new(),
+                ping_v6_calls: Vec::new(),
+                bench_calls: Vec::new(),
+                fail_add: false,
+            }
+        }
+
+        fn with_sample_data() -> Self {
+            let mut mock = Self::new();
+            let mac = MacAddr::new([0x02, 0, 0, 0, 0, 1]);
+            mock.interfaces.push(InterfaceInfo {
+                port: PortId(0),
+                is_tunnel: false,
+                mac,
+                ipv4: Some(Ipv4Cidr::new(Ipv4Addr::new(192, 168, 1, 1), 24)),
+                ipv6: Some(Ipv6Cidr::new(
+                    Ipv6Addr::from_segments([0x2001, 0x0db8, 0, 0, 0, 0, 0, 1]),
+                    64,
+                )),
+            });
+            mock.fdb.push(FdbEntry {
+                mac,
+                port: PortId(0),
+                last_seen_tick: 42,
+                valid: true,
+            });
+            mock.arp.push(ArpEntry {
+                ip: Ipv4Addr::new(192, 168, 1, 2),
+                mac,
+                last_seen_tick: 99,
+                valid: true,
+            });
+            mock.ndp.push(NdpEntry {
+                ip: Ipv6Addr::from_segments([0xfe80, 0, 0, 0, 0, 0, 0, 2]),
+                mac,
+                last_seen_tick: 77,
+                valid: true,
+            });
+            mock.routes4.push(RouteV4 {
+                dest: Ipv4Cidr::new(Ipv4Addr::new(10, 0, 0, 0), 8),
+                next_hop: Some(Ipv4Addr::new(192, 168, 1, 254)),
+                port: PortId(0),
+                metric: 10,
+                valid: true,
+            });
+            mock.routes6.push(RouteV6 {
+                dest: Ipv6Cidr::new(
+                    Ipv6Addr::from_segments([0x2001, 0x0db8, 0, 0, 0, 0, 0, 0]),
+                    64,
+                ),
+                next_hop: Some(Ipv6Addr::from_segments([0xfe80, 0, 0, 0, 0, 0, 0, 1])),
+                port: PortId(1),
+                metric: 20,
+                valid: true,
+            });
+            mock.tunnel = Some((
+                PortId(1),
+                EtherIpTunnelConfig::new(
+                    Ipv6Addr::from_segments([0x2001, 0x0db8, 0, 0, 0, 0, 0, 1]),
+                    Ipv6Addr::from_segments([0x2001, 0x0db8, 0, 0, 0, 0, 0, 2]),
+                    mac,
+                    MacAddr::new([0x02, 0, 0, 0, 0, 2]),
+                ),
+                1280,
+                1460,
+            ));
+            mock.stats.push(WorkerStats {
+                rx_packets: 100,
+                tx_packets: 90,
+                encapsulated: 40,
+                decapsulated: 30,
+                fragmented: 5,
+                reassembled: 4,
+                mss_clamped: 3,
+                dropped: 1,
+            });
+            mock
+        }
+    }
+
+    fn copy_snapshot<T: Copy>(src: &[T], out: &mut [T]) -> usize {
+        let count = src.len().min(out.len());
+        out[..count].copy_from_slice(&src[..count]);
+        count
+    }
+
+    impl RouterControl for MockControl {
+        fn status(&self) -> SystemStatus {
+            self.status
+        }
+
+        fn interfaces(&self, out: &mut [InterfaceInfo]) -> usize {
+            copy_snapshot(&self.interfaces, out)
+        }
+
+        fn fdb_snapshot(&self, out: &mut [FdbEntry]) -> usize {
+            copy_snapshot(&self.fdb, out)
+        }
+
+        fn arp_snapshot(&self, out: &mut [ArpEntry]) -> usize {
+            copy_snapshot(&self.arp, out)
+        }
+
+        fn ndp_snapshot(&self, out: &mut [NdpEntry]) -> usize {
+            copy_snapshot(&self.ndp, out)
+        }
+
+        fn routes_v4_snapshot(&self, out: &mut [RouteV4]) -> usize {
+            copy_snapshot(&self.routes4, out)
+        }
+
+        fn routes_v6_snapshot(&self, out: &mut [RouteV6]) -> usize {
+            copy_snapshot(&self.routes6, out)
+        }
+
+        fn add_route_v4(
+            &mut self,
+            dest: Ipv4Cidr,
+            next_hop: Option<Ipv4Addr>,
+            port: PortId,
+            metric: u16,
+        ) -> Result<(), RouterError> {
+            self.add_v4_calls.push((dest, next_hop, port, metric));
+            if self.fail_add {
+                Err(RouterError::BufferFull)
+            } else {
+                self.routes4.push(RouteV4 {
+                    dest,
+                    next_hop,
+                    port,
+                    metric,
+                    valid: true,
+                });
+                Ok(())
+            }
+        }
+
+        fn del_route_v4(&mut self, dest: Ipv4Cidr) -> bool {
+            self.del_v4_calls.push(dest);
+            if let Some(pos) = self.routes4.iter().position(|route| route.dest == dest) {
+                self.routes4.remove(pos);
+                true
+            } else {
+                false
+            }
+        }
+
+        fn add_route_v6(
+            &mut self,
+            dest: Ipv6Cidr,
+            next_hop: Option<Ipv6Addr>,
+            port: PortId,
+            metric: u16,
+        ) -> Result<(), RouterError> {
+            self.add_v6_calls.push((dest, next_hop, port, metric));
+            if self.fail_add {
+                Err(RouterError::BufferFull)
+            } else {
+                self.routes6.push(RouteV6 {
+                    dest,
+                    next_hop,
+                    port,
+                    metric,
+                    valid: true,
+                });
+                Ok(())
+            }
+        }
+
+        fn del_route_v6(&mut self, dest: Ipv6Cidr) -> bool {
+            self.del_v6_calls.push(dest);
+            if let Some(pos) = self.routes6.iter().position(|route| route.dest == dest) {
+                self.routes6.remove(pos);
+                true
+            } else {
+                false
+            }
+        }
+
+        fn tunnel_config(&self) -> Option<(PortId, EtherIpTunnelConfig, usize, u16)> {
+            self.tunnel
+        }
+
+        fn worker_stats(&self, out: &mut [WorkerStats]) -> usize {
+            copy_snapshot(&self.stats, out)
+        }
+
+        fn ping_v4(&mut self, dst: Ipv4Addr, count: u16, out: &mut dyn fmt::Write) {
+            self.ping_v4_calls.push((dst, count));
+            let _ = writeln!(out, "PING {} count={}", dst, count);
+        }
+
+        fn ping_v6(&mut self, dst: Ipv6Addr, count: u16, out: &mut dyn fmt::Write) {
+            self.ping_v6_calls.push((dst, count));
+            let _ = writeln!(out, "PING6 {} count={}", dst, count);
+        }
+
+        fn run_bench(&mut self, packets: usize, out: &mut dyn fmt::Write) {
+            self.bench_calls.push(packets);
+            let _ = writeln!(out, "BENCH packets={}", packets);
+        }
+    }
+
+    fn run(
+        shell: &mut JunosShell,
+        line: &str,
+        ctrl: &mut MockControl,
+        out: &mut ShellOutput,
+    ) -> ShellAction {
+        out.clear();
+        shell.execute_line(line, ctrl, out)
+    }
+
+    #[test]
+    fn config_defaults_and_validation() {
+        let cfg = JunosConfig::default();
+        assert_eq!(cfg.host_name_str(), "l2rt");
+        assert_eq!(cfg.tcp_mss, 1360);
+        assert_eq!(MAX_JUNOS_INTERFACES, 8);
+        assert_eq!(MAX_JUNOS_TUNNELS, 8);
+        assert_eq!(MAX_JUNOS_STATIC_V4, 32);
+        assert_eq!(MAX_JUNOS_STATIC_V6, 32);
+        assert!(cfg.validate().is_ok());
+        assert!(cfg.interfaces.iter().all(|iface| !iface.valid));
+        assert!(cfg.tunnels.iter().all(|tunnel| !tunnel.valid));
+        assert_eq!(cfg.static_routes_v4_len, 0);
+        assert_eq!(cfg.static_routes_v6_len, 0);
+
+        let text = cfg.to_string();
+        assert!(text.contains("system {\n    host-name l2rt;\n}"));
+        assert!(text.contains(
+            "security {\n    flow {\n        tcp-mss {\n            all-tcp {\n                mss 1360;"
+        ));
+    }
+
+    #[test]
+    fn operational_configure_commands_and_prompts() {
+        let mut shell = JunosShell::new(true);
+        let mut ctrl = MockControl::new();
+        let mut out = ShellOutput::new();
+        shell.write_banner_and_prompt(&mut out);
+        assert!(out.as_str().contains("l2rt Junos-style CLI"));
+        assert!(out.as_str().ends_with("admin@l2rt> "));
+
+        assert_eq!(run(&mut shell, "configure", &mut ctrl, &mut out), ShellAction::Continue);
+        assert!(out.as_str().contains("Entering configuration mode"));
+        assert!(shell.config_mode);
+
+        out.clear();
+        shell.write_prompt(&mut out);
+        assert_eq!(out.as_str(), "[edit]\r\nadmin@l2rt# ");
+
+        assert_eq!(run(&mut shell, "exit", &mut ctrl, &mut out), ShellAction::Continue);
+        assert!(!shell.config_mode);
+        assert_eq!(run(&mut shell, "edit", &mut ctrl, &mut out), ShellAction::Continue);
+        assert!(shell.config_mode);
+        assert!(out.as_str().contains("Entering configuration mode"));
+    }
+
+    #[test]
+    fn full_configuration_workflow_and_commit_routes() {
+        let mut shell = JunosShell::new(true);
+        let mut ctrl = MockControl::new();
+        let mut out = ShellOutput::new();
+
+        run(&mut shell, "configure", &mut ctrl, &mut out);
+        run(&mut shell, "set system host-name edge1", &mut ctrl, &mut out);
+        run(
+            &mut shell,
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/24",
+            &mut ctrl,
+            &mut out,
+        );
+        run(
+            &mut shell,
+            "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8::1/64",
+            &mut ctrl,
+            &mut out,
+        );
+        run(
+            &mut shell,
+            "set interfaces ge-0/0/1 unit 0 family inet address 192.168.1.1/24",
+            &mut ctrl,
+            &mut out,
+        );
+        run(
+            &mut shell,
+            "set interfaces et-0/0/0 tunnel type etherip-v6 local 2001:db8::1 remote 2001:db8::2 mtu 1400",
+            &mut ctrl,
+            &mut out,
+        );
+        run(
+            &mut shell,
+            "set interfaces vxlan0 tunnel type vxlan vni 100 local 10.0.0.1 remote 10.0.0.2 port 4789 mtu 1450",
+            &mut ctrl,
+            &mut out,
+        );
+        run(
+            &mut shell,
+            "set routing-options static route 10.1.0.0/16 next-hop 192.168.1.254 metric 10",
+            &mut ctrl,
+            &mut out,
+        );
+        run(
+            &mut shell,
+            "set routing-options rib inet6.0 static route 2001:db8:1::/64 next-hop fe80::1 metric 20",
+            &mut ctrl,
+            &mut out,
+        );
+        run(
+            &mut shell,
+            "set security flow tcp-mss all-tcp mss 1340",
+            &mut ctrl,
+            &mut out,
+        );
+
+        assert_eq!(shell.candidate.host_name_str(), "edge1");
+        assert_eq!(shell.candidate.tcp_mss, 1340);
+        assert_eq!(shell.candidate.interfaces.iter().filter(|i| i.valid).count(), 2);
+        assert_eq!(shell.candidate.tunnels.iter().filter(|t| t.valid).count(), 2);
+        assert_eq!(shell.candidate.static_routes_v4_len, 1);
+        assert_eq!(shell.candidate.static_routes_v6_len, 1);
+
+        // Brace format show.
+        run(&mut shell, "show", &mut ctrl, &mut out);
+        let text = out.as_str();
+        assert!(text.contains("host-name edge1;"));
+        assert!(text.contains("ge-0/0/0 {"));
+        assert!(text.contains("address 10.0.0.1/24;"));
+        assert!(text.contains("family inet6 {"));
+        assert!(text.contains("address 2001:db8::1/64;"));
+        assert!(text.contains("type etherip-v6;"));
+        assert!(text.contains("type vxlan;"));
+        assert!(text.contains("vni 100;"));
+        assert!(text.contains("mtu 1450;"));
+        assert!(text.contains("route 10.1.0.0/16 {"));
+        assert!(text.contains("rib inet6.0 {"));
+        assert!(text.contains("route 2001:db8:1::/64 {"));
+        assert!(text.contains("mss 1340;"));
+
+        // Display set format.
+        run(&mut shell, "show | display set", &mut ctrl, &mut out);
+        let text = out.as_str();
+        for needle in [
+            "set system host-name edge1",
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/24",
+            "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8::1/64",
+            "set interfaces et-0/0/0 tunnel type etherip-v6 local 2001:db8::1 remote 2001:db8::2 mtu 1400",
+            "set interfaces vxlan0 tunnel type vxlan vni 100 local 10.0.0.1 remote 10.0.0.2 port 4789 mtu 1450",
+            "set routing-options static route 10.1.0.0/16 next-hop 192.168.1.254 metric 10",
+            "set routing-options rib inet6.0 static route 2001:db8:1::/64 next-hop fe80::1 metric 20",
+            "set security flow tcp-mss all-tcp mss 1340",
+        ] {
+            assert!(text.contains(needle), "missing set line: {needle}\n{text}");
+        }
+
+        // Compare diff.
+        run(&mut shell, "show | compare", &mut ctrl, &mut out);
+        let text = out.as_str();
+        assert!(text.contains("+ set system host-name edge1"));
+        assert!(text.contains("+ set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/24"));
+        assert!(text.contains("+ set interfaces vxlan0 tunnel type vxlan"));
+        assert!(text.contains("+ set routing-options static route 10.1.0.0/16"));
+        assert!(text.contains("+ set routing-options rib inet6.0 static route 2001:db8:1::/64"));
+        assert!(text.contains("+ set security flow tcp-mss all-tcp mss 1340"));
+        assert!(text.contains("- set system host-name l2rt"));
+
+        // Commit check does not apply anything.
+        run(&mut shell, "commit check", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("configuration check succeeds"));
+        assert!(ctrl.add_v4_calls.is_empty());
+        assert_eq!(shell.active.host_name_str(), "l2rt");
+
+        // Commit applies config and routes.
+        run(&mut shell, "commit", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("commit complete"));
+        assert_eq!(shell.active.host_name_str(), "edge1");
+        assert_eq!(shell.active.static_routes_v4_len, 1);
+        assert_eq!(ctrl.add_v4_calls.len(), 1);
+        let (dest, next_hop, port, metric) = ctrl.add_v4_calls[0];
+        assert_eq!(dest, Ipv4Cidr::new(Ipv4Addr::new(10, 1, 0, 0), 16));
+        assert_eq!(next_hop, Some(Ipv4Addr::new(192, 168, 1, 254)));
+        assert_eq!(port, PortId(0));
+        assert_eq!(metric, 10);
+        assert_eq!(ctrl.add_v6_calls.len(), 1);
+        let (dest6, next_hop6, port6, metric6) = ctrl.add_v6_calls[0];
+        assert_eq!(
+            dest6,
+            Ipv6Cidr::new(
+                Ipv6Addr::from_segments([0x2001, 0x0db8, 1, 0, 0, 0, 0, 0]),
+                64
+            )
+        );
+        assert_eq!(
+            next_hop6,
+            Some(Ipv6Addr::from_segments([0xfe80, 0, 0, 0, 0, 0, 0, 1]))
+        );
+        assert_eq!(port6, PortId(0));
+        assert_eq!(metric6, 20);
+
+        // Clean compare after commit.
+        run(&mut shell, "show | compare", &mut ctrl, &mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn delete_rollback_and_route_removal() {
+        let mut shell = JunosShell::new(true);
+        let mut ctrl = MockControl::new();
+        let mut out = ShellOutput::new();
+
+        run(&mut shell, "configure", &mut ctrl, &mut out);
+        run(
+            &mut shell,
+            "set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/24",
+            &mut ctrl,
+            &mut out,
+        );
+        run(
+            &mut shell,
+            "set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8::1/64",
+            &mut ctrl,
+            &mut out,
+        );
+        run(
+            &mut shell,
+            "set routing-options static route 10.9.0.0/16 next-hop 10.0.0.2 metric 5",
+            &mut ctrl,
+            &mut out,
+        );
+        run(
+            &mut shell,
+            "set routing-options rib inet6.0 static route 2001:db8:9::/64 next-hop fe80::2",
+            &mut ctrl,
+            &mut out,
+        );
+        run(&mut shell, "set system host-name temp", &mut ctrl, &mut out);
+        run(&mut shell, "commit", &mut ctrl, &mut out);
+        assert_eq!(ctrl.routes4.len(), 1);
+        assert_eq!(ctrl.routes6.len(), 1);
+
+        // Delete statements and commit removals.
+        run(
+            &mut shell,
+            "delete interfaces ge-0/0/0 unit 0 family inet address",
+            &mut ctrl,
+            &mut out,
+        );
+        assert!(shell.candidate.find_interface("ge-0/0/0").unwrap().ipv4.is_none());
+        assert!(shell.candidate.find_interface("ge-0/0/0").unwrap().ipv6.is_some());
+        run(
+            &mut shell,
+            "delete routing-options static route 10.9.0.0/16",
+            &mut ctrl,
+            &mut out,
+        );
+        run(
+            &mut shell,
+            "delete routing-options rib inet6.0 static route 2001:db8:9::/64",
+            &mut ctrl,
+            &mut out,
+        );
+        run(&mut shell, "delete system host-name", &mut ctrl, &mut out);
+        assert_eq!(shell.candidate.host_name_str(), "l2rt");
+        assert_eq!(shell.candidate.static_routes_v4_len, 0);
+        assert_eq!(shell.candidate.static_routes_v6_len, 0);
+
+        run(&mut shell, "show | compare", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("- set system host-name temp"));
+        assert!(out.as_str().contains("+ set system host-name l2rt"));
+        assert!(out.as_str().contains("- set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/24"));
+        assert!(out.as_str().contains("- set routing-options static route 10.9.0.0/16"));
+
+        run(&mut shell, "commit", &mut ctrl, &mut out);
+        assert_eq!(ctrl.del_v4_calls, vec![Ipv4Cidr::new(Ipv4Addr::new(10, 9, 0, 0), 16)]);
+        assert_eq!(ctrl.del_v6_calls.len(), 1);
+        assert!(ctrl.routes4.is_empty());
+        assert!(ctrl.routes6.is_empty());
+
+        // Rollback discards uncommitted changes.
+        run(&mut shell, "set system host-name scratch", &mut ctrl, &mut out);
+        run(&mut shell, "rollback 0", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("rollback"));
+        assert_eq!(shell.candidate, shell.active);
+        assert_eq!(shell.candidate.host_name_str(), "l2rt");
+
+        run(&mut shell, "set system host-name again", &mut ctrl, &mut out);
+        run(&mut shell, "rollback", &mut ctrl, &mut out);
+        assert_eq!(shell.candidate, shell.active);
+    }
+
+    #[test]
+    fn edit_up_top_relative_paths() {
+        let mut shell = JunosShell::new(true);
+        let mut ctrl = MockControl::new();
+        let mut out = ShellOutput::new();
+
+        run(&mut shell, "configure", &mut ctrl, &mut out);
+        run(&mut shell, "edit interfaces", &mut ctrl, &mut out);
+        assert_eq!(shell.hierarchy_str(), "interfaces");
+
+        run(
+            &mut shell,
+            "set ge-0/0/0 unit 0 family inet address 10.0.0.1/24",
+            &mut ctrl,
+            &mut out,
+        );
+        assert!(shell.candidate.find_interface("ge-0/0/0").is_some());
+
+        run(&mut shell, "edit ge-0/0/0", &mut ctrl, &mut out);
+        assert_eq!(shell.hierarchy_str(), "interfaces ge-0/0/0");
+        run(
+            &mut shell,
+            "set unit 0 family inet6 address 2001:db8::1/64",
+            &mut ctrl,
+            &mut out,
+        );
+        let iface = shell.candidate.find_interface("ge-0/0/0").unwrap();
+        assert!(iface.ipv4.is_some());
+        assert!(iface.ipv6.is_some());
+
+        out.clear();
+        shell.write_prompt(&mut out);
+        assert_eq!(out.as_str(), "[edit interfaces ge-0/0/0]\r\nadmin@l2rt# ");
+
+        run(&mut shell, "up", &mut ctrl, &mut out);
+        assert_eq!(shell.hierarchy_str(), "interfaces");
+        run(&mut shell, "up", &mut ctrl, &mut out);
+        assert_eq!(shell.hierarchy_str(), "");
+        run(&mut shell, "up", &mut ctrl, &mut out);
+        assert_eq!(shell.hierarchy_str(), "");
+
+        run(&mut shell, "edit routing-options", &mut ctrl, &mut out);
+        run(
+            &mut shell,
+            "set static route 10.2.0.0/16 next-hop 192.168.1.1 metric 3",
+            &mut ctrl,
+            &mut out,
+        );
+        assert_eq!(shell.candidate.static_routes_v4_len, 1);
+
+        run(&mut shell, "top", &mut ctrl, &mut out);
+        assert_eq!(shell.hierarchy_str(), "");
+        run(&mut shell, "edit system", &mut ctrl, &mut out);
+        run(&mut shell, "set host-name relhost", &mut ctrl, &mut out);
+        assert_eq!(shell.candidate.host_name_str(), "relhost");
+        run(&mut shell, "delete host-name", &mut ctrl, &mut out);
+        assert_eq!(shell.candidate.host_name_str(), "l2rt");
+    }
+
+    #[test]
+    fn run_operational_commands_from_config_mode() {
+        let mut shell = JunosShell::new(true);
+        let mut ctrl = MockControl::with_sample_data();
+        let mut out = ShellOutput::new();
+
+        run(&mut shell, "configure", &mut ctrl, &mut out);
+        assert!(shell.config_mode);
+        run(&mut shell, "run show status", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("Online cores: 4"));
+        assert!(shell.config_mode);
+
+        run(&mut shell, "run show interfaces", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("Port 0 (lan)"));
+        assert!(shell.config_mode);
+
+        run(&mut shell, "run show configuration | display set", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("set system host-name l2rt"));
+        assert!(shell.config_mode);
+    }
+
+    #[test]
+    fn operational_show_aliases_and_commands() {
+        let mut shell = JunosShell::new(true);
+        let mut ctrl = MockControl::with_sample_data();
+        let mut out = ShellOutput::new();
+
+        run(&mut shell, "show status", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("Online cores: 4"));
+        run(&mut shell, "show ethernet-switching table", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("02:00:00:00:00:01"));
+        run(&mut shell, "show mac", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("02:00:00:00:00:01"));
+        run(&mut shell, "show arp", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("192.168.1.2"));
+        run(&mut shell, "show ipv6 neighbors", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("fe80::2"));
+        run(&mut shell, "show ndp", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("fe80::2"));
+        run(&mut shell, "show route", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("IPv4 routes:"));
+        run(&mut shell, "show tunnels", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("Tunnel port 1"));
+        run(&mut shell, "tunnel show", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("Tunnel port 1"));
+        run(&mut shell, "show system statistics", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("Worker 0"));
+        run(&mut shell, "stats", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("Worker 0"));
+
+        run(&mut shell, "show configuration", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("host-name l2rt;"));
+        run(&mut shell, "show configuration | display set", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("set system host-name l2rt"));
+
+        run(&mut shell, "ping 192.168.1.2 count 3", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("PING 192.168.1.2 count=3"));
+        assert_eq!(ctrl.ping_v4_calls[0], (Ipv4Addr::new(192, 168, 1, 2), 3));
+        run(&mut shell, "ping 2001:db8::1 2", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("PING6 2001:db8::1 count=2"));
+
+        run(&mut shell, "request system bench 250", &mut ctrl, &mut out);
+        assert_eq!(ctrl.bench_calls, vec![250]);
+        run(&mut shell, "bench", &mut ctrl, &mut out);
+        assert_eq!(ctrl.bench_calls, vec![250, 1000]);
+
+        run(&mut shell, "help", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("show configuration"));
+        run(&mut shell, "?", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("Commands:"));
+
+        assert_eq!(run(&mut shell, "request system power-off", &mut ctrl, &mut out), ShellAction::Shutdown);
+        assert_eq!(run(&mut shell, "shutdown", &mut ctrl, &mut out), ShellAction::Shutdown);
+        assert_eq!(run(&mut shell, "poweroff", &mut ctrl, &mut out), ShellAction::Shutdown);
+
+        assert_eq!(run(&mut shell, "exit", &mut ctrl, &mut out), ShellAction::ExitSession);
+        assert_eq!(run(&mut shell, "quit", &mut ctrl, &mut out), ShellAction::ExitSession);
+    }
+
+    #[test]
+    fn config_errors_and_validation_failures() {
+        let mut shell = JunosShell::new(true);
+        let mut ctrl = MockControl::new();
+        let mut out = ShellOutput::new();
+
+        run(&mut shell, "configure", &mut ctrl, &mut out);
+        run(&mut shell, "set system host-name", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("unsupported system configuration"));
+        run(&mut shell, "set interfaces ge-0/0/0 unit 0 family inet address bad", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("invalid IPv4 CIDR"));
+        run(&mut shell, "set interfaces et-0/0/0 tunnel type etherip-v6 local 10.0.0.1 remote 10.0.0.2", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("invalid IPv6 local"));
+        run(&mut shell, "set interfaces vxlan0 tunnel type vxlan vni 5 local 10.0.0.1 remote 2001:db8::2", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("same address family"));
+        run(&mut shell, "set security flow tcp-mss all-tcp mss nope", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("invalid tcp mss"));
+        run(&mut shell, "set routing-options static route 10.0.0.0/8 next-hop bad", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("invalid IPv4 next-hop"));
+        run(&mut shell, "delete routing-options static route 10.0.0.0/8", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("not found"));
+        run(&mut shell, "bogus", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("Unknown command"));
+        run(&mut shell, "help", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("Configuration commands"));
+
+        // Injected invalid candidate fails commit check and commit.
+        shell.candidate.tcp_mss = 0;
+        run(&mut shell, "commit check", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("configuration check fails"));
+        run(&mut shell, "commit", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("commit failed"));
+        shell.candidate = shell.active;
+
+        ctrl.fail_add = true;
+        run(&mut shell, "set routing-options static route 10.7.0.0/16 next-hop 10.0.0.1", &mut ctrl, &mut out);
+        run(&mut shell, "commit", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("commit failed"));
+        assert_eq!(shell.active.static_routes_v4_len, 0);
+    }
+
+    #[test]
+    fn exit_config_uncommitted_warning_and_exit_configuration_mode() {
+        let mut shell = JunosShell::new(true);
+        let mut ctrl = MockControl::new();
+        let mut out = ShellOutput::new();
+
+        run(&mut shell, "configure", &mut ctrl, &mut out);
+        run(&mut shell, "set system host-name changed", &mut ctrl, &mut out);
+        run(&mut shell, "exit", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("uncommitted"));
+        assert!(!shell.config_mode);
+
+        run(&mut shell, "configure", &mut ctrl, &mut out);
+        run(&mut shell, "set system host-name changed", &mut ctrl, &mut out);
+        run(&mut shell, "exit configuration-mode", &mut ctrl, &mut out);
+        assert!(!shell.config_mode);
+    }
+
+    #[test]
+    fn feed_bytes_editing_prompt_and_config_mode() {
+        let mut shell = JunosShell::new(true);
+        let mut ctrl = MockControl::new();
+        let mut out = ShellOutput::new();
+
+        let action = shell.feed_bytes(b"show status\r\n", &mut ctrl, &mut out);
+        assert_eq!(action, ShellAction::Continue);
+        let text = out.as_str();
+        assert!(text.starts_with("show status\r\n"));
+        assert!(text.contains("Online cores: 4"));
+        assert!(text.ends_with("admin@l2rt> "));
+
+        out.clear();
+        let action = shell.feed_bytes(b"configure\r", &mut ctrl, &mut out);
+        assert_eq!(action, ShellAction::Continue);
+        assert!(out.as_str().contains("Entering configuration mode"));
+        assert!(out.as_str().ends_with("[edit]\r\nadmin@l2rt# "));
+
+        // Split CRLF must not execute an empty line.
+        out.clear();
+        shell.feed_bytes(b"\n", &mut ctrl, &mut out);
+        assert!(out.is_empty());
+
+        // Backspace/delete editing.
+        out.clear();
+        shell.feed_bytes(
+            b"set system host-name fooX\x08\x7fbar\r",
+            &mut ctrl,
+            &mut out,
+        );
+        assert!(out.as_str().contains("\x08 \x08"));
+        assert_eq!(shell.candidate.host_name_str(), "fobar");
+
+        // Ctrl-C cancels line and emits config prompt.
+        out.clear();
+        shell.feed_bytes(b"garbage\x03set system host-name ok\r", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("^C\r\n"));
+        assert!(out.as_str().ends_with("[edit]\r\nadmin@l2rt# "));
+        assert_eq!(shell.candidate.host_name_str(), "ok");
+
+        // Exit from config returns to operational prompt in feed_bytes.
+        out.clear();
+        shell.feed_bytes(b"exit\r", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("uncommitted"));
+        assert!(out.as_str().ends_with("admin@l2rt> "));
+
+        // Operational exit ends session without another prompt.
+        out.clear();
+        let action = shell.feed_bytes(b"exit\r", &mut ctrl, &mut out);
+        assert_eq!(action, ShellAction::ExitSession);
+        assert!(!out.as_str().ends_with("admin@l2rt> "));
+
+        // No-echo mode and shutdown action.
+        let mut quiet = JunosShell::with_user(false, "ops");
+        out.clear();
+        let action = quiet.feed_bytes(b"show status\r", &mut ctrl, &mut out);
+        assert_eq!(action, ShellAction::Continue);
+        assert!(!out.as_str().starts_with("show status"));
+        assert!(out.as_str().contains("Online cores: 4"));
+        assert!(out.as_str().ends_with("ops@l2rt> "));
+        out.clear();
+        let action = quiet.feed_bytes(b"request system power-off\r", &mut ctrl, &mut out);
+        assert_eq!(action, ShellAction::Shutdown);
+    }
+}

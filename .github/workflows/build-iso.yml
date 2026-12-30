@@ -93,6 +93,10 @@ jobs:
             -m 256M \
             -bios "$OVMF" \
             -cdrom dist/l2rt-os-selftest.iso \
+            -netdev user,id=wan0 \
+            -device virtio-net-pci,netdev=wan0,mac=52:54:00:12:34:01,disable-modern=on \
+            -netdev user,id=lan0 \
+            -device virtio-net-pci,netdev=lan0,mac=52:54:00:12:34:02,disable-modern=on \
             -serial file:"$SERIAL_LOG" \
             -display none \
             -no-reboot \

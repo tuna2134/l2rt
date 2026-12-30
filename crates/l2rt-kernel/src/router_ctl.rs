@@ -4,11 +4,12 @@
 
 use core::arch::global_asm;
 use core::cell::UnsafeCell;
-use core::fmt;
+use core::fmt::{self, Write as _};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use l2rt_core::bridge::FdbEntry;
-use l2rt_core::etherip::EtherIpTunnelConfig;
+use l2rt_core::etherip::{self, EtherIpTunnelConfig};
+use l2rt_core::junos::JunosShell;
 use l2rt_core::netstack::{
     ManagementStack, SSH_PORT, StackConfig, StackStorage,
 };
@@ -23,6 +24,8 @@ use l2rt_core::shell::{
     InterfaceInfo, RouterControl, RouterShell, ShellAction, ShellOutput, SystemStatus,
 };
 use l2rt_core::ssh::{SshServerConfig, SshServerSession};
+use l2rt_core::tunnel::{L2TunnelCodec, TunnelConfig, TunnelRegistry};
+use l2rt_core::vxlan::{self, VxlanTunnelConfig};
 use l2rt_core::{
     Ipv6Addr, MacAddr, PacketBuf, PortId, RouterError,
 };
@@ -67,6 +70,121 @@ fn router_tick() -> u64 {
 
 fn now_ms() -> i64 {
     (rdtsc() / 1_000_000) as i64
+}
+
+// ---------------------------------------------------------------------------
+// JunosShell wrapper preserving legacy operational commands
+// ---------------------------------------------------------------------------
+
+const SHELL_LINE_CAPACITY: usize = 256;
+
+/// Serial/SSH shell front-end built on `l2rt_core::junos::JunosShell`.
+///
+/// JunosShell provides operational (`admin@l2rt> `) and configuration
+/// (`admin@l2rt# `) modes. The legacy operational `route add` / `route del`
+/// commands are delegated to RouterShell so every existing command remains
+/// available.
+struct KernelShell {
+    junos: JunosShell,
+    line_buf: [u8; SHELL_LINE_CAPACITY],
+    line_len: usize,
+    skip_lf: bool,
+}
+
+impl KernelShell {
+    fn new(echo: bool) -> Self {
+        Self {
+            junos: JunosShell::new(echo),
+            line_buf: [0u8; SHELL_LINE_CAPACITY],
+            line_len: 0,
+            skip_lf: false,
+        }
+    }
+
+    #[cfg_attr(not(feature = "interactive"), allow(dead_code))]
+    fn write_banner_and_prompt(&self, out: &mut ShellOutput) {
+        self.junos.write_banner_and_prompt(out);
+    }
+
+    fn execute_line(
+        &mut self,
+        line: &str,
+        ctrl: &mut dyn RouterControl,
+        out: &mut ShellOutput,
+    ) -> ShellAction {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() && !self.junos.config_mode {
+            if let Some(command) = trimmed.split_whitespace().next() {
+                if command.eq_ignore_ascii_case("route") {
+                    let mut legacy = RouterShell::new(false);
+                    return legacy.execute_line(trimmed, ctrl, out);
+                }
+            }
+        }
+        self.junos.execute_line(line, ctrl, out)
+    }
+
+    fn feed_bytes(
+        &mut self,
+        input: &[u8],
+        ctrl: &mut dyn RouterControl,
+        out: &mut ShellOutput,
+    ) -> ShellAction {
+        for &byte in input {
+            if byte == b'\n' && self.skip_lf {
+                self.skip_lf = false;
+                continue;
+            }
+            self.skip_lf = false;
+
+            match byte {
+                b'\r' | b'\n' => {
+                    if self.junos.echo {
+                        let _ = out.write_str("\r\n");
+                    }
+                    let mut line = [0u8; SHELL_LINE_CAPACITY];
+                    let len = self.line_len;
+                    line[..len].copy_from_slice(&self.line_buf[..len]);
+                    self.line_len = 0;
+                    if byte == b'\r' {
+                        self.skip_lf = true;
+                    }
+                    let line_str = core::str::from_utf8(&line[..len]).unwrap_or("");
+                    let action = self.execute_line(line_str, ctrl, out);
+                    if action != ShellAction::Continue {
+                        return action;
+                    }
+                    self.junos.write_prompt(out);
+                }
+                0x03 => {
+                    self.line_len = 0;
+                    if self.junos.echo {
+                        let _ = out.write_str("^C\r\n");
+                    }
+                    self.junos.write_prompt(out);
+                }
+                0x08 | 0x7F => {
+                    if self.line_len > 0 {
+                        self.line_len -= 1;
+                        if self.junos.echo {
+                            let _ = out.write_str("\x08 \x08");
+                        }
+                    }
+                }
+                0x20..=0x7E => {
+                    if self.line_len < SHELL_LINE_CAPACITY {
+                        self.line_buf[self.line_len] = byte;
+                        self.line_len += 1;
+                        if self.junos.echo {
+                            let _ = out.write_char(byte as char);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        ShellAction::Continue
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -960,7 +1078,7 @@ fn pump_ssh_pair(
 fn run_ssh_shell_command(
     client: &mut SshTestClient,
     slot: &'static SshSlot,
-    shell: &mut RouterShell,
+    shell: &mut KernelShell,
     control: &mut KernelRouterControl,
     command: &[u8],
     expected: &[&[u8]],
@@ -1031,7 +1149,7 @@ fn run_ssh_selftest() -> bool {
         tunnel,
     );
     let mut client = SshTestClient::new();
-    let mut shell = RouterShell::new(false);
+    let mut shell = KernelShell::new(false);
     let mut c2s = [0u8; 4096];
     let mut s2c = [0u8; 4096];
 
@@ -1097,7 +1215,7 @@ fn run_cli_selftest() -> bool {
         &SHARED_TEST,
         tunnel,
     );
-    let mut shell = RouterShell::new(true);
+    let mut shell = KernelShell::new(true);
     let mut out = ShellOutput::new();
 
     shell.execute_line("help", &mut control, &mut out);
@@ -1132,9 +1250,261 @@ fn run_cli_selftest() -> bool {
     let action = shell.feed_bytes(b"show status\r\n", &mut control, &mut out);
     let feed_ok = action == ShellAction::Continue
         && out.as_str().contains("Online cores:")
-        && out.as_str().contains("l2rt> ");
+        && out.as_str().contains("admin@l2rt> ");
 
     help_ok && status_ok && route_add_ok && route_show_ok && bench_ok && feed_ok
+}
+
+fn run_tunnel_vxlan_selftest() -> bool {
+    let mut inner = [0u8; 64];
+    inner[0..6].copy_from_slice(&PEER_MAC.0);
+    inner[6..12].copy_from_slice(&LOCAL_MAC.0);
+    inner[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+    for (i, byte) in inner[14..].iter_mut().enumerate() {
+        *byte = (i as u8).wrapping_mul(11).wrapping_add(3);
+    }
+
+    let etherip_cfg = tunnel_config();
+    let vxlan_v4_cfg = VxlanTunnelConfig::new_ipv4(
+        100,
+        [10, 0, 0, 1],
+        [10, 0, 0, 2],
+        LOCAL_MAC,
+        PEER_MAC,
+    );
+    let vxlan_v6_cfg =
+        VxlanTunnelConfig::new_ipv6(200, LOCAL_IPV6, PEER_IPV6, LOCAL_MAC, PEER_MAC);
+
+    let etherip = TunnelConfig::EtherIpV6(etherip_cfg);
+    let vxlan_v4 = TunnelConfig::Vxlan(vxlan_v4_cfg);
+    let vxlan_v6 = TunnelConfig::Vxlan(vxlan_v6_cfg);
+
+    // VXLAN over IPv4 roundtrip.
+    let enc_v4 = match vxlan_v4.encapsulate(&inner) {
+        Ok(packet) => packet,
+        Err(_) => return false,
+    };
+    let dec_v4 = match vxlan_v4.decapsulate_eth(enc_v4.as_slice()) {
+        Ok(frame) => frame,
+        Err(_) => return false,
+    };
+    if dec_v4 != &inner[..] {
+        return false;
+    }
+    let parsed_v4 = match vxlan::decapsulate_vxlan(enc_v4.as_slice(), Some(&vxlan_v4_cfg)) {
+        Ok(decap) => decap,
+        Err(_) => return false,
+    };
+    if parsed_v4.vni != 100 || parsed_v4.inner_frame != &inner[..] {
+        return false;
+    }
+
+    // VXLAN over IPv6 roundtrip, including raw IPv6 payload decapsulation.
+    let enc_v6 = match vxlan_v6.encapsulate(&inner) {
+        Ok(packet) => packet,
+        Err(_) => return false,
+    };
+    let dec_v6 = match vxlan_v6.decapsulate_eth(enc_v6.as_slice()) {
+        Ok(frame) => frame,
+        Err(_) => return false,
+    };
+    if dec_v6 != &inner[..] {
+        return false;
+    }
+    let raw_v6 = &enc_v6.as_slice()[14..];
+    match vxlan_v6.decapsulate_ipv6_payload(raw_v6) {
+        Ok(frame) if frame == &inner[..] => {}
+        _ => return false,
+    }
+
+    // EtherIP over IPv6 roundtrip (outer Ethernet and raw IPv6 payload).
+    let enc_eth = match etherip.encapsulate(&inner) {
+        Ok(packet) => packet,
+        Err(_) => return false,
+    };
+    let dec_eth = match etherip.decapsulate_eth(enc_eth.as_slice()) {
+        Ok(frame) => frame,
+        Err(_) => return false,
+    };
+    if dec_eth != &inner[..] {
+        return false;
+    }
+    match etherip.decapsulate_ipv6_payload(&enc_eth.as_slice()[14..]) {
+        Ok(frame) if frame == &inner[..] => {}
+        _ => return false,
+    }
+
+    // Cross-encapsulation decoders must reject the wrong tunnel protocol.
+    if vxlan::decapsulate_vxlan(enc_eth.as_slice(), Some(&vxlan_v6_cfg)).is_ok() {
+        return false;
+    }
+    if etherip::decapsulate_ipv6(enc_v6.as_slice(), None, None).is_ok() {
+        return false;
+    }
+    if etherip::decapsulate_ipv6(enc_v4.as_slice(), None, None).is_ok() {
+        return false;
+    }
+
+    // Extensible TunnelRegistry: register, look up by name/port/VNI, decode.
+    let mut registry = TunnelRegistry::new();
+    if registry.register("vxlan-v4", vxlan_v4).is_err() {
+        return false;
+    }
+    if registry.register_with_port("vxlan-v6", 4790, vxlan_v6).is_err() {
+        return false;
+    }
+    if registry.register("etherip0", etherip).is_err() {
+        return false;
+    }
+    if registry.len() != 3
+        || !registry.contains("vxlan-v4")
+        || !registry.contains("vxlan-v6")
+        || !registry.contains("etherip0")
+        || registry.iter().count() != 3
+    {
+        return false;
+    }
+    match registry.get_by_vni(100) {
+        Some(config) if config.decapsulate_eth(enc_v4.as_slice()) == Ok(&inner[..]) => {}
+        _ => return false,
+    }
+    match registry.get_by_vni(200) {
+        Some(config) if config.decapsulate_eth(enc_v6.as_slice()) == Ok(&inner[..]) => {}
+        _ => return false,
+    }
+    match registry.get_by_port(4790) {
+        Some(config) if config.decapsulate_eth(enc_v6.as_slice()) == Ok(&inner[..]) => {}
+        _ => return false,
+    }
+    match registry.get_by_name("etherip0") {
+        Some(config)
+            if config.kind() == l2rt_core::tunnel::TunnelKind::EtherIpV6
+                && config.overhead_bytes() > 0
+                && config.decapsulate_eth(enc_eth.as_slice()) == Ok(&inner[..]) => {}
+        _ => return false,
+    }
+    // Re-registering an existing name updates in place.
+    if registry.register("vxlan-v4", vxlan_v4).is_err() || registry.len() != 3 {
+        return false;
+    }
+    true
+}
+
+fn run_junos_selftest() -> bool {
+    MGMT_TEST_A.init(StackConfig::new(LOCAL_MAC, LOCAL_IPV4, LOCAL_IPV6_CIDR));
+    let tunnel = tunnel_config();
+    let mut control = KernelRouterControl::new(
+        &MGMT_TEST_A,
+        None,
+        &SHARED_TEST,
+        tunnel,
+    );
+    let mut shell = JunosShell::new(false);
+    let mut out = ShellOutput::new();
+
+    shell.write_banner_and_prompt(&mut out);
+    if !out.as_str().contains("admin@l2rt> ") {
+        return false;
+    }
+    out.clear();
+
+    shell.execute_line("configure", &mut control, &mut out);
+    if !shell.config_mode || !out.as_str().contains("Entering configuration mode") {
+        return false;
+    }
+    out.clear();
+    shell.write_prompt(&mut out);
+    if !out.as_str().contains("[edit]") || !out.as_str().contains("admin@l2rt# ") {
+        return false;
+    }
+    out.clear();
+
+    let commands = [
+        "set system host-name edge1",
+        "set interfaces vxlan0 tunnel type vxlan vni 100 local 10.0.0.1 remote 10.0.0.2 port 4789 mtu 1450",
+        "set routing-options static route 172.31.0.0/16 next-hop 10.0.0.2 metric 7",
+    ];
+    for command in commands {
+        shell.execute_line(command, &mut control, &mut out);
+        if out.as_str().contains("error:") {
+            return false;
+        }
+        out.clear();
+    }
+    if shell.candidate.host_name_str() != "edge1"
+        || shell.candidate.static_routes_v4_len != 1
+    {
+        return false;
+    }
+    match shell.candidate.find_tunnel("vxlan0") {
+        Some(t) if t.vni == 100 && t.mtu == 1450 && t.dst_port == 4789 => {}
+        _ => return false,
+    }
+
+    shell.execute_line("show | compare", &mut control, &mut out);
+    if !out.as_str().contains("+ set system host-name edge1")
+        || !out.as_str().contains("+ set interfaces vxlan0 tunnel type vxlan vni 100")
+        || !out.as_str().contains("+ set routing-options static route 172.31.0.0/16")
+        || !out.as_str().contains("- set system host-name l2rt")
+    {
+        return false;
+    }
+    out.clear();
+
+    shell.execute_line("commit", &mut control, &mut out);
+    if !out.as_str().contains("commit complete")
+        || shell.active.host_name_str() != "edge1"
+        || shell.active.static_routes_v4_len != 1
+    {
+        return false;
+    }
+    match shell.active.find_tunnel("vxlan0") {
+        Some(t) if t.vni == 100 => {}
+        _ => return false,
+    }
+    let route_installed = MGMT_TEST_A
+        .with(|stack| {
+            matches!(
+                stack.routing().lookup_v4(Ipv4Addr::new(172, 31, 5, 5)),
+                Some(route)
+                    if route.dest == Ipv4Cidr::new(Ipv4Addr::new(172, 31, 0, 0), 16)
+            )
+        })
+        .unwrap_or(false);
+    if !route_installed {
+        return false;
+    }
+    out.clear();
+
+    shell.execute_line("show configuration", &mut control, &mut out);
+    if !out.as_str().contains("host-name edge1;")
+        || !out.as_str().contains("vxlan0 {")
+        || !out.as_str().contains("type vxlan;")
+        || !out.as_str().contains("vni 100;")
+        || !out.as_str().contains("route 172.31.0.0/16 {")
+    {
+        return false;
+    }
+    out.clear();
+
+    shell.execute_line("set system host-name rollback-me", &mut control, &mut out);
+    out.clear();
+    shell.execute_line("rollback 0", &mut control, &mut out);
+    if !out.as_str().contains("rollback complete")
+        || shell.candidate != shell.active
+        || shell.candidate.host_name_str() != "edge1"
+    {
+        return false;
+    }
+    out.clear();
+
+    shell.execute_line("exit", &mut control, &mut out);
+    if shell.config_mode {
+        return false;
+    }
+    out.clear();
+    shell.write_prompt(&mut out);
+    out.as_str().contains("admin@edge1> ")
 }
 
 extern "C" fn router_selftest_entry(_argument: usize) -> u64 {
@@ -1146,6 +1516,20 @@ extern "C" fn router_selftest_entry(_argument: usize) -> u64 {
         );
     } else {
         serial_println!("[selftest] FAIL: control-plane self-test failed");
+        ok = false;
+    }
+
+    if run_tunnel_vxlan_selftest() {
+        serial_println!("[selftest] PASS: VXLAN (IPv4/IPv6) + EtherIP + TunnelRegistry");
+    } else {
+        serial_println!("[selftest] FAIL: VXLAN/EtherIP/TunnelRegistry self-test failed");
+        ok = false;
+    }
+
+    if run_junos_selftest() {
+        serial_println!("[selftest] PASS: Juniper JunosShell config/commit/compare");
+    } else {
+        serial_println!("[selftest] FAIL: Juniper JunosShell self-test failed");
         ok = false;
     }
 
@@ -1224,8 +1608,8 @@ mod interactive {
             &SHARED_LIVE,
             tunnel,
         );
-        let mut serial_shell = RouterShell::new(true);
-        let mut ssh_shell = RouterShell::new(false);
+        let mut serial_shell = KernelShell::new(true);
+        let mut ssh_shell = KernelShell::new(false);
         let mut serial_out = ShellOutput::new();
         let mut ssh_shell_out = ShellOutput::new();
 
@@ -1233,7 +1617,8 @@ mod interactive {
         serial::write_bytes(serial_out.as_bytes());
         serial_out.clear();
 
-        let mut rx_frame = [0u8; 1514];
+        let mut rx_frames = [PacketBuf::new(); 16];
+        let mut tx_frames = [PacketBuf::new(); 8];
         let mut tcp_in = [0u8; 4096];
         let mut shell_in = [0u8; 512];
         let mut tcp_out = [0u8; 4096];
@@ -1260,7 +1645,7 @@ mod interactive {
                 match action {
                     ShellAction::Continue => {}
                     ShellAction::ExitSession => {
-                        serial_shell = RouterShell::new(true);
+                        serial_shell = KernelShell::new(true);
                         serial_shell.write_banner_and_prompt(&mut serial_out);
                         serial::write_bytes(serial_out.as_bytes());
                         serial_out.clear();
@@ -1280,15 +1665,9 @@ mod interactive {
 
             MGMT_LIVE.with(|stack| {
                 if has_nic {
-                    let mut received = 0usize;
-                    while received < 32 {
-                        match virtio_net::poll_rx(0, &mut rx_frame) {
-                            Some(len) => {
-                                let _ = stack.push_rx_frame(&rx_frame[..len], tick_amount);
-                                received += 1;
-                            }
-                            None => break,
-                        }
+                    let received = virtio_net::poll_rx_batch(0, &mut rx_frames[..]);
+                    for frame in rx_frames.iter().take(received) {
+                        let _ = stack.push_rx_frame(frame.as_slice(), tick_amount);
                     }
                 }
                 let _ = stack.poll(millis);
@@ -1308,13 +1687,32 @@ mod interactive {
                     }
                 }
                 if has_nic {
-                    while let Some(packet) = stack.pop_tx_frame() {
-                        let mut ok = virtio_net::send_tx(0, packet.as_slice());
+                    loop {
+                        let mut tx_count = 0usize;
+                        while tx_count < tx_frames.len() {
+                            match stack.pop_tx_frame() {
+                                Some(packet) => {
+                                    tx_frames[tx_count] = packet;
+                                    tx_count += 1;
+                                }
+                                None => break,
+                            }
+                        }
+                        if tx_count == 0 {
+                            break;
+                        }
+                        let mut sent = virtio_net::send_tx_batch(0, &tx_frames[..tx_count]);
                         let mut spins = 0usize;
-                        while !ok && spins < 2000 {
+                        while sent < tx_count && spins < 2000 {
                             core::hint::spin_loop();
-                            ok = virtio_net::send_tx(0, packet.as_slice());
+                            sent += virtio_net::send_tx_batch(
+                                0,
+                                &tx_frames[sent..tx_count],
+                            );
                             spins += 1;
+                        }
+                        if sent < tx_count {
+                            break;
                         }
                     }
                 }
@@ -1342,7 +1740,7 @@ mod interactive {
             } else if !live_session_present {
                 if SSH_LIVE_SLOT.install(SshServerConfig::default_config()) {
                     live_session_present = true;
-                    ssh_shell = RouterShell::new(false);
+                    ssh_shell = KernelShell::new(false);
                     ssh_shell_announced = false;
                     ssh_pending_len = 0;
                     ssh_pending_off = 0;
@@ -1424,7 +1822,7 @@ mod interactive {
                     match action {
                         ShellAction::Continue => {}
                         ShellAction::ExitSession => {
-                            ssh_shell = RouterShell::new(false);
+                            ssh_shell = KernelShell::new(false);
                             ssh_shell_announced = false;
                         }
                         ShellAction::Shutdown => {

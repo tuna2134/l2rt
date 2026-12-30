@@ -151,6 +151,7 @@ xorriso -as mkisofs \
   -V "L2RT_OS" \
   -o "$ISO_OUT" \
   -r -J \
+  -eltorito-alt-boot \
   -e efiboot.img \
   -no-emul-boot \
   -isohybrid-gpt-basdat \
