@@ -1002,10 +1002,27 @@ impl JunosShell {
         ctrl: &mut dyn RouterControl,
         out: &mut ShellOutput,
     ) -> ShellAction {
-        let mut tokens = line.split_whitespace();
-        let Some(command) = tokens.next() else {
+        let mut all_tokens: [&str; MAX_TOKENS] = [""; MAX_TOKENS];
+        let mut count = 0usize;
+        for token in line.split_whitespace() {
+            if count < MAX_TOKENS {
+                all_tokens[count] = token;
+                count += 1;
+            }
+        }
+        if let Some(prefix_len) = strip_trailing_question(&mut all_tokens, count) {
+            if prefix_len == 0 {
+                write_operational_help(out);
+            } else {
+                write_operational_context_help(&all_tokens[..prefix_len], out);
+            }
             return ShellAction::Continue;
-        };
+        }
+        if count == 0 {
+            return ShellAction::Continue;
+        }
+        let command = all_tokens[0];
+        let mut tokens = all_tokens[1..count].iter().copied();
 
         if command.eq_ignore_ascii_case("configure") || command.eq_ignore_ascii_case("edit") {
             self.enter_config_mode(out);
@@ -1247,6 +1264,70 @@ impl JunosShell {
             return ShellAction::Continue;
         };
         let rest = line[command.len()..].trim_start();
+
+        let mut rest_tokens: [&str; MAX_TOKENS] = [""; MAX_TOKENS];
+        let mut rest_count = 0usize;
+        for token in rest.split_whitespace() {
+            if rest_count < MAX_TOKENS {
+                rest_tokens[rest_count] = token;
+                rest_count += 1;
+            }
+        }
+        let (help_cmd, help_prefix_len) = if let Some(prefix_len) =
+            strip_trailing_question(&mut rest_tokens, rest_count)
+        {
+            (Some(command), prefix_len)
+        } else if rest_count == 0 {
+            if let Some(stripped) = command.strip_suffix('?') {
+                if !stripped.is_empty() {
+                    (Some(stripped), 0)
+                } else {
+                    (None, 0)
+                }
+            } else {
+                (None, 0)
+            }
+        } else {
+            (None, 0)
+        };
+        if let Some(cmd) = help_cmd {
+            if cmd.eq_ignore_ascii_case("set")
+                || cmd.eq_ignore_ascii_case("delete")
+                || cmd.eq_ignore_ascii_case("edit")
+            {
+                let hlen = self.hierarchy_len.min(HIERARCHY_CAPACITY);
+                let hstr = core::str::from_utf8(&self.hierarchy[..hlen]).unwrap_or("");
+                let mut path: [&str; MAX_TOKENS] = [""; MAX_TOKENS];
+                let mut path_len = 0usize;
+                for token in hstr
+                    .split_whitespace()
+                    .chain(rest_tokens[..help_prefix_len].iter().copied())
+                {
+                    if path_len < MAX_TOKENS {
+                        path[path_len] = token;
+                        path_len += 1;
+                    }
+                }
+                write_config_path_help(cmd, &path[..path_len], out);
+                return ShellAction::Continue;
+            }
+            if cmd.eq_ignore_ascii_case("show") {
+                write_config_show_help(out);
+                return ShellAction::Continue;
+            }
+            if cmd.eq_ignore_ascii_case("commit") {
+                write_config_commit_help(out);
+                return ShellAction::Continue;
+            }
+            if cmd.eq_ignore_ascii_case("rollback") {
+                write_config_rollback_help(out);
+                return ShellAction::Continue;
+            }
+            if cmd.eq_ignore_ascii_case("run") {
+                write_operational_context_help(&rest_tokens[..help_prefix_len], out);
+                return ShellAction::Continue;
+            }
+        }
 
         if command.eq_ignore_ascii_case("set") {
             self.handle_config_set(rest, out);
@@ -2160,6 +2241,350 @@ fn apply_route_diff(
         }
     }
     Ok(())
+}
+
+fn strip_trailing_question<'a>(
+    tokens: &mut [&'a str; MAX_TOKENS],
+    len: usize,
+) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let last = tokens[len - 1];
+    if last == "?" {
+        Some(len - 1)
+    } else if let Some(stripped) = last.strip_suffix('?') {
+        if stripped.is_empty() {
+            Some(len - 1)
+        } else {
+            tokens[len - 1] = stripped;
+            Some(len)
+        }
+    } else {
+        None
+    }
+}
+
+fn path_eq(path: &[&str], index: usize, keyword: &str) -> bool {
+    path.get(index)
+        .map_or(false, |token| token.eq_ignore_ascii_case(keyword))
+}
+
+fn write_help_line(out: &mut ShellOutput, option: &str, description: &str) {
+    let _ = writeln!(out, "  {}  {}", option, description);
+}
+
+fn write_config_path_help(verb: &str, path: &[&str], out: &mut ShellOutput) {
+    if path.is_empty() {
+        write_help_line(out, "system", "System configuration (host-name)");
+        write_help_line(out, "interfaces", "Network interfaces and tunnels");
+        write_help_line(out, "routing-options", "Static routing tables (IPv4/IPv6)");
+        write_help_line(out, "security", "Security flow and TCP MSS clamping");
+        return;
+    }
+    if path_eq(path, 0, "system") && path.len() == 1 {
+        write_help_line(out, "host-name <name>", "Set router hostname");
+        return;
+    }
+    if path_eq(path, 0, "interfaces") {
+        if path.len() == 1 {
+            write_help_line(
+                out,
+                "<name>",
+                "Interface or tunnel name (e.g. ge-0/0/0, eth0, etherip0, vxlan0)",
+            );
+            return;
+        }
+        if path.len() == 2 {
+            write_help_line(out, "unit 0", "Logical unit 0 configuration");
+            write_help_line(
+                out,
+                "tunnel",
+                "Tunnel encapsulation (type etherip-v6|vxlan ...)",
+            );
+            write_help_line(
+                out,
+                "disable",
+                "Administratively disable interface or tunnel",
+            );
+            return;
+        }
+        if path_eq(path, 2, "unit") {
+            if path.len() == 3 {
+                write_help_line(out, "0", "Logical unit 0");
+                return;
+            }
+            if path_eq(path, 3, "0") {
+                if path.len() == 4 {
+                    write_help_line(out, "family inet", "IPv4 address family");
+                    write_help_line(
+                        out,
+                        "family inet6",
+                        "IPv6 address family (static address or RA autoconf)",
+                    );
+                    return;
+                }
+                if path_eq(path, 4, "family") {
+                    if path.len() == 5 {
+                        write_help_line(
+                            out,
+                            "inet",
+                            "IPv4 protocol family (address <ipv4/prefix>)",
+                        );
+                        write_help_line(
+                            out,
+                            "inet6",
+                            "IPv6 protocol family (address <ipv6/prefix> | autoconf)",
+                        );
+                        return;
+                    }
+                    if path.len() == 6 && path_eq(path, 5, "inet") {
+                        write_help_line(
+                            out,
+                            "address <ipv4/prefix>",
+                            "IPv4 address (e.g. 192.168.1.1/24)",
+                        );
+                        return;
+                    }
+                    if path.len() == 6 && path_eq(path, 5, "inet6") {
+                        write_help_line(
+                            out,
+                            "address <ipv6/prefix>",
+                            "Static IPv6 address (or tunnel logical IPv6)",
+                        );
+                        write_help_line(
+                            out,
+                            "autoconf",
+                            "Enable IPv6 RA/SLAAC autoconfiguration (alias: ra)",
+                        );
+                        return;
+                    }
+                }
+            }
+        } else if path_eq(path, 2, "tunnel") {
+            if path.len() == 3 {
+                write_help_line(
+                    out,
+                    "type etherip-v6 local <ipv6> remote <ipv6> [mtu <bytes>]",
+                    "EtherIP over IPv6 tunnel",
+                );
+                write_help_line(
+                    out,
+                    "type vxlan vni <id> local <ip> remote <ip> [port <udp-port>] [mtu <bytes>]",
+                    "VXLAN tunnel",
+                );
+                return;
+            }
+            if path_eq(path, 3, "type") {
+                if path.len() == 4 {
+                    write_help_line(
+                        out,
+                        "etherip-v6",
+                        "EtherIP over IPv6 (local <ipv6> remote <ipv6> [mtu <bytes>])",
+                    );
+                    write_help_line(
+                        out,
+                        "vxlan",
+                        "VXLAN (vni <id> local <ip> remote <ip> [port <udp-port>] [mtu <bytes>])",
+                    );
+                    return;
+                }
+                if path.len() >= 5 && path_eq(path, 4, "etherip-v6") {
+                    write_help_line(out, "local <ipv6>", "Local underlay IPv6 endpoint");
+                    write_help_line(out, "remote <ipv6>", "Remote underlay IPv6 endpoint");
+                    write_help_line(out, "mtu <bytes>", "Tunnel MTU (default 1280)");
+                    return;
+                }
+                if path.len() >= 5 && path_eq(path, 4, "vxlan") {
+                    write_help_line(out, "vni <id>", "24-bit VXLAN Network Identifier");
+                    write_help_line(out, "local <ip>", "Local underlay IPv4/IPv6 endpoint");
+                    write_help_line(out, "remote <ip>", "Remote underlay IPv4/IPv6 endpoint");
+                    write_help_line(
+                        out,
+                        "port <udp-port>",
+                        "Destination UDP port (default 4789)",
+                    );
+                    write_help_line(out, "mtu <bytes>", "Tunnel MTU (default 1500)");
+                    return;
+                }
+            }
+        }
+        let _ = writeln!(out, "No further completions for '{}' at this path.", verb);
+        return;
+    }
+    if path_eq(path, 0, "routing-options") {
+        if path.len() == 1 {
+            write_help_line(out, "static", "IPv4 static routes");
+            write_help_line(out, "rib inet6.0", "IPv6 routing table");
+            return;
+        }
+        if path_eq(path, 1, "static") && path.len() == 2 {
+            write_help_line(
+                out,
+                "route <ipv4/prefix> next-hop <ipv4> [metric <n>]",
+                "IPv4 static route",
+            );
+            return;
+        }
+        if path_eq(path, 1, "rib") {
+            if path.len() == 2 {
+                write_help_line(out, "inet6.0", "IPv6 unicast routing table");
+                return;
+            }
+            if path_eq(path, 2, "inet6.0") {
+                if path.len() == 3 {
+                    write_help_line(out, "static", "IPv6 static routes");
+                    return;
+                }
+                if path.len() == 4 && path_eq(path, 3, "static") {
+                    write_help_line(
+                        out,
+                        "route <ipv6/prefix> next-hop <ipv6> [metric <n>]",
+                        "IPv6 static route",
+                    );
+                    return;
+                }
+            }
+        }
+        let _ = writeln!(out, "No further completions for '{}' at this path.", verb);
+        return;
+    }
+    if path_eq(path, 0, "security") {
+        if path.len() == 1 {
+            write_help_line(out, "flow", "Flow-based options");
+            return;
+        }
+        if path_eq(path, 1, "flow") {
+            if path.len() == 2 {
+                write_help_line(out, "tcp-mss", "TCP MSS clamping");
+                return;
+            }
+            if path_eq(path, 2, "tcp-mss") {
+                if path.len() == 3 {
+                    write_help_line(out, "all-tcp", "Apply to all TCP SYN segments");
+                    return;
+                }
+                if path.len() == 4 && path_eq(path, 3, "all-tcp") {
+                    write_help_line(out, "mss <bytes>", "Maximum Segment Size (e.g. 1360)");
+                    return;
+                }
+            }
+        }
+        let _ = writeln!(out, "No further completions for '{}' at this path.", verb);
+        return;
+    }
+    let _ = writeln!(out, "No further completions for '{}' at this path.", verb);
+}
+
+fn write_config_show_help(out: &mut ShellOutput) {
+    write_help_line(out, "<cr>", "Show candidate configuration");
+    write_help_line(
+        out,
+        "| display set",
+        "Display candidate configuration in set format",
+    );
+    write_help_line(
+        out,
+        "| compare",
+        "Show diff against active configuration",
+    );
+}
+
+fn write_config_commit_help(out: &mut ShellOutput) {
+    write_help_line(out, "<cr>", "Commit candidate configuration");
+    write_help_line(out, "check", "Validate candidate configuration");
+    write_help_line(
+        out,
+        "and-quit",
+        "Commit and return to operational mode",
+    );
+}
+
+fn write_config_rollback_help(out: &mut ShellOutput) {
+    write_help_line(out, "<cr>", "Discard candidate changes");
+    write_help_line(out, "0", "Roll back to previous configuration");
+}
+
+fn write_operational_context_help(path: &[&str], out: &mut ShellOutput) {
+    if path.is_empty() {
+        write_operational_help(out);
+        return;
+    }
+    if path.len() == 1 && path[0].eq_ignore_ascii_case("show") {
+        write_help_line(out, "configuration", "Show active configuration");
+        write_help_line(out, "status", "Show system status");
+        write_help_line(out, "interfaces", "Show network interfaces");
+        write_help_line(out, "ethernet-switching", "Show MAC address table");
+        write_help_line(out, "arp", "Show ARP cache");
+        write_help_line(out, "ipv6", "Show IPv6 neighbor cache");
+        write_help_line(out, "route", "Show routing tables");
+        write_help_line(out, "tunnels", "Show tunnel configuration");
+        write_help_line(out, "system", "Show system statistics");
+        return;
+    }
+    if path.len() == 2 && path[0].eq_ignore_ascii_case("show") {
+        if path[1].eq_ignore_ascii_case("configuration")
+            || path[1].eq_ignore_ascii_case("config")
+        {
+            write_help_line(out, "<cr>", "Show active configuration");
+            write_help_line(
+                out,
+                "| display set",
+                "Display configuration in set format",
+            );
+            return;
+        }
+        if path[1].eq_ignore_ascii_case("ethernet-switching") {
+            write_help_line(out, "table", "Show MAC address table");
+            return;
+        }
+        if path[1].eq_ignore_ascii_case("ipv6") {
+            write_help_line(out, "neighbors", "Show NDP cache");
+            return;
+        }
+        if path[1].eq_ignore_ascii_case("system") {
+            write_help_line(out, "statistics", "Show worker statistics");
+            return;
+        }
+    }
+    if path.len() == 1 && path[0].eq_ignore_ascii_case("ping") {
+        write_help_line(
+            out,
+            "<ipv4|ipv6> [count <n>|<n>]",
+            "Send ICMP echo requests",
+        );
+        return;
+    }
+    if path.len() == 1 && path[0].eq_ignore_ascii_case("request") {
+        write_help_line(out, "system", "System operations");
+        return;
+    }
+    if path.len() == 2
+        && path[0].eq_ignore_ascii_case("request")
+        && path[1].eq_ignore_ascii_case("system")
+    {
+        write_help_line(out, "bench [packets]", "Run packet benchmark");
+        write_help_line(out, "power-off", "Shut down router");
+        return;
+    }
+    if path.len() == 1
+        && (path[0].eq_ignore_ascii_case("configure") || path[0].eq_ignore_ascii_case("edit"))
+    {
+        write_help_line(out, "<cr>", "Enter configuration mode");
+        return;
+    }
+    if path.len() >= 1
+        && (path[0].eq_ignore_ascii_case("set") || path[0].eq_ignore_ascii_case("delete"))
+    {
+        let _ = writeln!(
+            out,
+            "Note: '{}' is a configuration-mode command. Run 'configure' first.",
+            path[0]
+        );
+        write_config_path_help(path[0], &path[1..], out);
+        return;
+    }
+    write_operational_help(out);
 }
 
 fn write_operational_help(out: &mut ShellOutput) {
@@ -3174,5 +3599,184 @@ mod tests {
         let tunnel = cfg.find_tunnel("et-0/0/0").unwrap();
         assert!(!tunnel.disabled);
         assert_eq!(tunnel.state(), InterfaceState::Enabled);
+    }
+
+    #[test]
+    fn config_mode_context_help_paths() {
+        let mut shell = JunosShell::new(true);
+        let mut ctrl = MockControl::new();
+        let mut out = ShellOutput::new();
+        run(&mut shell, "configure", &mut ctrl, &mut out);
+
+        run(&mut shell, "set ?", &mut ctrl, &mut out);
+        let text = out.as_str();
+        assert!(text.contains("system"));
+        assert!(text.contains("interfaces"));
+        assert!(text.contains("routing-options"));
+        assert!(text.contains("security"));
+        assert!(!text.contains("Unknown command"));
+
+        run(&mut shell, "set interfaces ?", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("<name>"));
+        assert!(out.as_str().contains("ge-0/0/0"));
+
+        run(&mut shell, "set interfaces eth0 ?", &mut ctrl, &mut out);
+        let text = out.as_str();
+        assert!(text.contains("unit 0"));
+        assert!(text.contains("tunnel"));
+        assert!(text.contains("disable"));
+
+        run(
+            &mut shell,
+            "set interfaces eth0 unit 0 family inet6 ?",
+            &mut ctrl,
+            &mut out,
+        );
+        let text = out.as_str();
+        assert!(text.contains("address <ipv6/prefix>"));
+        assert!(text.contains("autoconf"));
+
+        run(
+            &mut shell,
+            "set interfaces etherip0 tunnel type ?",
+            &mut ctrl,
+            &mut out,
+        );
+        let text = out.as_str();
+        assert!(text.contains("etherip-v6"));
+        assert!(text.contains("vxlan"));
+
+        run(
+            &mut shell,
+            "set interfaces etherip0 tunnel type etherip-v6 ?",
+            &mut ctrl,
+            &mut out,
+        );
+        let text = out.as_str();
+        assert!(text.contains("local <ipv6>"));
+        assert!(text.contains("remote <ipv6>"));
+        assert!(text.contains("mtu <bytes>"));
+
+        run(&mut shell, "set routing-options ?", &mut ctrl, &mut out);
+        let text = out.as_str();
+        assert!(text.contains("static"));
+        assert!(text.contains("rib inet6.0"));
+
+        run(&mut shell, "set security ?", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("flow"));
+
+        // Keywords are matched case-insensitively.
+        run(&mut shell, "SET INTERFACES ?", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("<name>"));
+    }
+
+    #[test]
+    fn config_mode_hierarchy_aware_context_help() {
+        let mut shell = JunosShell::new(true);
+        let mut ctrl = MockControl::new();
+        let mut out = ShellOutput::new();
+        run(&mut shell, "configure", &mut ctrl, &mut out);
+        run(&mut shell, "edit interfaces eth0", &mut ctrl, &mut out);
+
+        run(&mut shell, "set ?", &mut ctrl, &mut out);
+        let text = out.as_str();
+        assert!(text.contains("unit 0"));
+        assert!(text.contains("tunnel"));
+        assert!(text.contains("disable"));
+
+        run(&mut shell, "delete ?", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("unit 0"));
+
+        run(&mut shell, "up", &mut ctrl, &mut out);
+        run(&mut shell, "set ?", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("<name>"));
+    }
+
+    #[test]
+    fn operational_and_config_context_help_commands() {
+        let mut shell = JunosShell::new(true);
+        let mut ctrl = MockControl::new();
+        let mut out = ShellOutput::new();
+
+        run(&mut shell, "show ?", &mut ctrl, &mut out);
+        let text = out.as_str();
+        for sub in [
+            "configuration",
+            "status",
+            "interfaces",
+            "ethernet-switching",
+            "arp",
+            "ipv6",
+            "route",
+            "tunnels",
+            "system",
+        ] {
+            assert!(text.contains(sub), "missing show completion {sub}");
+        }
+
+        run(&mut shell, "show configuration ?", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("<cr>"));
+        assert!(out.as_str().contains("| display set"));
+
+        run(&mut shell, "show ethernet-switching ?", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("table"));
+
+        run(&mut shell, "show ipv6 ?", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("neighbors"));
+
+        run(&mut shell, "show system ?", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("statistics"));
+
+        run(&mut shell, "ping ?", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("<ipv4|ipv6>"));
+
+        run(&mut shell, "request ?", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("system"));
+
+        run(&mut shell, "request system ?", &mut ctrl, &mut out);
+        let text = out.as_str();
+        assert!(text.contains("bench [packets]"));
+        assert!(text.contains("power-off"));
+
+        run(&mut shell, "configure ?", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("<cr>"));
+        assert!(out.as_str().contains("Enter configuration mode"));
+        assert!(!shell.config_mode);
+
+        run(&mut shell, "edit ?", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("Enter configuration mode"));
+        assert!(!shell.config_mode);
+
+        run(&mut shell, "configure", &mut ctrl, &mut out);
+        assert!(shell.config_mode);
+
+        run(&mut shell, "show ?", &mut ctrl, &mut out);
+        let text = out.as_str();
+        assert!(text.contains("<cr>"));
+        assert!(text.contains("| display set"));
+        assert!(text.contains("| compare"));
+
+        run(&mut shell, "commit ?", &mut ctrl, &mut out);
+        let text = out.as_str();
+        assert!(text.contains("<cr>"));
+        assert!(text.contains("check"));
+        assert!(text.contains("and-quit"));
+
+        run(&mut shell, "rollback ?", &mut ctrl, &mut out);
+        let text = out.as_str();
+        assert!(text.contains("<cr>"));
+        assert!(text.contains("0"));
+
+        run(&mut shell, "run ?", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("Commands:"));
+
+        run(&mut shell, "run show ?", &mut ctrl, &mut out);
+        let text = out.as_str();
+        assert!(text.contains("configuration"));
+        assert!(text.contains("ethernet-switching"));
+
+        run(&mut shell, "edit ?", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("system"));
+        assert!(out.as_str().contains("interfaces"));
     }
 }
