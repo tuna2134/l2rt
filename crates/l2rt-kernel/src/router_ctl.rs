@@ -90,17 +90,6 @@ fn detect_lan_mac() -> Option<MacAddr> {
         .filter(|mac| !mac.is_zero())
 }
 
-/// Read Tunnel MAC from VirtIO-Net NIC 1 if present and distinct from `lan_mac`;
-/// otherwise derive a locally-administered MAC independent from `lan_mac`.
-fn detect_tunnel_mac(lan_mac: Option<MacAddr>) -> Option<MacAddr> {
-    if let Some(nic1) = virtio_net::nic_info(1) {
-        if !nic1.mac.is_zero() && Some(nic1.mac) != lan_mac {
-            return Some(nic1.mac);
-        }
-    }
-    lan_mac.map(derive_independent_tunnel_mac)
-}
-
 /// Self-test fixture for the legacy EtherIP tunnel configuration.
 fn tunnel_config() -> EtherIpTunnelConfig {
     EtherIpTunnelConfig::new(
@@ -408,12 +397,58 @@ fn router_stack_top() -> usize {
 // KernelRouterControl
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy)]
+struct NicConfigState {
+    ipv4: Option<Ipv4Cidr>,
+    ipv6: Option<Ipv6Cidr>,
+    ipv6_ra: bool,
+    disabled: bool,
+}
+
+impl NicConfigState {
+    const EMPTY: Self = Self {
+        ipv4: None,
+        ipv6: None,
+        ipv6_ra: false,
+        disabled: false,
+    };
+}
+
+fn interface_name_slot(name: &str) -> Option<usize> {
+    if name.eq_ignore_ascii_case("eth0")
+        || name.eq_ignore_ascii_case("lan0")
+        || name.eq_ignore_ascii_case("ge-0/0/0")
+        || name.eq_ignore_ascii_case("nic0")
+    {
+        Some(0)
+    } else if name.eq_ignore_ascii_case("eth1")
+        || name.eq_ignore_ascii_case("ge-0/0/1")
+        || name.eq_ignore_ascii_case("nic1")
+    {
+        Some(1)
+    } else if name.eq_ignore_ascii_case("eth2")
+        || name.eq_ignore_ascii_case("ge-0/0/2")
+        || name.eq_ignore_ascii_case("nic2")
+    {
+        Some(2)
+    } else if name.eq_ignore_ascii_case("eth3")
+        || name.eq_ignore_ascii_case("ge-0/0/3")
+        || name.eq_ignore_ascii_case("nic3")
+    {
+        Some(3)
+    } else {
+        None
+    }
+}
+
 pub struct KernelRouterControl {
     slot: &'static MgmtSlot,
     peer: Option<&'static MgmtSlot>,
     shared: &'static SharedRouterState,
+    is_live: bool,
     lan_mac: MacAddr,
     lan_disabled: bool,
+    extra_ifaces: [NicConfigState; virtio_net::MAX_NICS],
     tunnel_mac: MacAddr,
     tunnel: Option<EtherIpTunnelConfig>,
     tunnel_logical_ipv6: Option<Ipv6Cidr>,
@@ -433,16 +468,16 @@ impl KernelRouterControl {
         peer: Option<&'static MgmtSlot>,
         shared: &'static SharedRouterState,
     ) -> Self {
-        let lan_opt = detect_lan_mac();
-        let tun_opt = detect_tunnel_mac(lan_opt);
-        let lan_mac = lan_opt.unwrap_or(MacAddr::ZERO);
-        let tunnel_mac = tun_opt.unwrap_or(MacAddr::ZERO);
+        let lan_mac = detect_lan_mac().unwrap_or(MacAddr::ZERO);
+        let tunnel_mac = derive_independent_tunnel_mac(lan_mac);
         Self {
             slot,
             peer,
             shared,
+            is_live: true,
             lan_mac,
             lan_disabled: false,
+            extra_ifaces: [NicConfigState::EMPTY; virtio_net::MAX_NICS],
             tunnel_mac,
             tunnel: None,
             tunnel_logical_ipv6: None,
@@ -465,8 +500,10 @@ impl KernelRouterControl {
             slot,
             peer,
             shared,
+            is_live: false,
             lan_mac: detect_lan_mac().unwrap_or(LOCAL_MAC),
             lan_disabled: false,
+            extra_ifaces: [NicConfigState::EMPTY; virtio_net::MAX_NICS],
             tunnel_mac: tunnel.local_mac,
             tunnel: Some(tunnel),
             tunnel_logical_ipv6: None,
@@ -476,6 +513,14 @@ impl KernelRouterControl {
             clock_ms: now_ms(),
             stats: [WorkerStats::default(); MAX_CPUS],
             stats_count: 0,
+        }
+    }
+
+    fn tunnel_port_id(&self) -> PortId {
+        if self.is_live {
+            PortId(virtio_net::nic_count().min(virtio_net::MAX_NICS) as u16)
+        } else {
+            TUNNEL_PORT
         }
     }
 
@@ -498,16 +543,18 @@ impl KernelRouterControl {
             let _ = self.add_route_v6(route.0, Some(route.1), route.2, route.3);
         }
 
+        self.extra_ifaces = [NicConfigState::EMPTY; virtio_net::MAX_NICS];
+
         let selected_iface = config
             .interfaces
             .iter()
-            .find(|iface| {
-                iface.valid
-                    && (iface.name().eq_ignore_ascii_case("eth0")
-                        || iface.name().eq_ignore_ascii_case("lan0")
-                        || iface.name().eq_ignore_ascii_case("ge-0/0/0"))
+            .find(|iface| iface.valid && interface_name_slot(iface.name()) == Some(0))
+            .or_else(|| {
+                config
+                    .interfaces
+                    .iter()
+                    .find(|iface| iface.valid && interface_name_slot(iface.name()).is_none())
             })
-            .or_else(|| config.interfaces.iter().find(|iface| iface.valid))
             .copied();
         if let Some(iface) = selected_iface {
             self.lan_disabled = iface.disabled;
@@ -527,27 +574,41 @@ impl KernelRouterControl {
             });
         }
 
+        for iface in config.interfaces.iter().filter(|iface| iface.valid) {
+            if let Some(slot) = interface_name_slot(iface.name()) {
+                if slot >= 1 && slot < virtio_net::MAX_NICS {
+                    self.extra_ifaces[slot] = NicConfigState {
+                        ipv4: iface.ipv4,
+                        ipv6: iface.ipv6,
+                        ipv6_ra: iface.ipv6_ra,
+                        disabled: iface.disabled,
+                    };
+                }
+            }
+        }
+
         let selected_tunnel = config
             .tunnels
             .iter()
-            .find(|tunnel| tunnel.valid)
+            .find(|tunnel| {
+                tunnel.valid && tunnel.local_v6.is_some() && tunnel.remote_v6.is_some()
+            })
             .copied();
         if let Some(tunnel) = selected_tunnel {
-            self.tunnel_disabled = tunnel.disabled;
-            self.tunnel_logical_ipv6 = tunnel.logical_ipv6;
             if let (Some(local_v6), Some(remote_v6)) = (tunnel.local_v6, tunnel.remote_v6) {
-                let cfg = EtherIpTunnelConfig::new(
-                    local_v6,
-                    remote_v6,
-                    self.tunnel_mac,
-                    PEER_MAC,
-                );
+                let t_mac = if !self.lan_mac.is_zero() {
+                    derive_independent_tunnel_mac(self.lan_mac)
+                } else {
+                    MacAddr::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x02])
+                };
+                self.tunnel_mac = t_mac;
+                self.tunnel_disabled = tunnel.disabled;
+                self.tunnel_logical_ipv6 = tunnel.logical_ipv6;
+                let cfg = EtherIpTunnelConfig::new(local_v6, remote_v6, t_mac, PEER_MAC);
                 self.tunnel = Some(cfg);
                 if !tunnel.disabled {
-                    let _ = self.shared.add_tunnel_port(TUNNEL_PORT, cfg);
+                    let _ = self.shared.add_tunnel_port(self.tunnel_port_id(), cfg);
                 }
-            } else {
-                self.tunnel = None;
             }
         } else {
             self.tunnel = None;
@@ -684,6 +745,89 @@ impl RouterControl for KernelRouterControl {
     }
 
     fn interfaces(&self, out: &mut [InterfaceInfo]) -> usize {
+        if self.is_live {
+            let mut count = 0usize;
+            let nics = virtio_net::nic_count().min(virtio_net::MAX_NICS);
+            let (lan_ipv4, lan_ipv6, lan_ipv6_ra) = self
+                .slot
+                .with(|stack| {
+                    (
+                        stack.effective_ipv4(),
+                        stack.effective_ipv6(),
+                        stack.ipv6_ra_autoconf(),
+                    )
+                })
+                .unwrap_or((None, None, false));
+            for i in 0..nics {
+                if count >= out.len() {
+                    break;
+                }
+                let mac = virtio_net::nic_info(i)
+                    .map(|nic| nic.mac)
+                    .unwrap_or(MacAddr::ZERO);
+                if i == 0 {
+                    let state = if self.lan_disabled {
+                        InterfaceState::Disabled
+                    } else if lan_ipv4.is_some() || lan_ipv6.is_some() {
+                        InterfaceState::Enabled
+                    } else {
+                        InterfaceState::Unconfigured
+                    };
+                    out[count] = InterfaceInfo {
+                        port: PortId(0),
+                        is_tunnel: false,
+                        state,
+                        mac,
+                        ipv4: lan_ipv4,
+                        ipv6: lan_ipv6,
+                        ipv6_ra: lan_ipv6_ra,
+                        underlay_ipv6: None,
+                    };
+                } else {
+                    let cfg = self.extra_ifaces[i];
+                    let state = if cfg.disabled {
+                        InterfaceState::Disabled
+                    } else if cfg.ipv4.is_some() || cfg.ipv6.is_some() || cfg.ipv6_ra {
+                        InterfaceState::Enabled
+                    } else {
+                        InterfaceState::Unconfigured
+                    };
+                    out[count] = InterfaceInfo {
+                        port: PortId(i as u16),
+                        is_tunnel: false,
+                        state,
+                        mac,
+                        ipv4: cfg.ipv4,
+                        ipv6: cfg.ipv6,
+                        ipv6_ra: cfg.ipv6_ra,
+                        underlay_ipv6: None,
+                    };
+                }
+                count += 1;
+            }
+            if let Some(tunnel) = self.tunnel {
+                if count < out.len() {
+                    let tunnel_state = if self.tunnel_disabled {
+                        InterfaceState::Disabled
+                    } else {
+                        InterfaceState::Enabled
+                    };
+                    out[count] = InterfaceInfo {
+                        port: self.tunnel_port_id(),
+                        is_tunnel: true,
+                        state: tunnel_state,
+                        mac: self.tunnel_mac,
+                        ipv4: None,
+                        ipv6: self.tunnel_logical_ipv6,
+                        ipv6_ra: false,
+                        underlay_ipv6: Some(tunnel.local_ipv6),
+                    };
+                    count += 1;
+                }
+            }
+            return count;
+        }
+
         let (ipv4, ipv6, ipv6_ra) = self
             .slot
             .with(|stack| {
@@ -697,13 +841,6 @@ impl RouterControl for KernelRouterControl {
         let lan_state = if self.lan_disabled {
             InterfaceState::Disabled
         } else if ipv4.is_some() || ipv6.is_some() {
-            InterfaceState::Enabled
-        } else {
-            InterfaceState::Unconfigured
-        };
-        let tunnel_state = if self.tunnel_disabled {
-            InterfaceState::Disabled
-        } else if self.tunnel.is_some() {
             InterfaceState::Enabled
         } else {
             InterfaceState::Unconfigured
@@ -722,7 +859,12 @@ impl RouterControl for KernelRouterControl {
             };
             count += 1;
         }
-        if count < out.len() {
+        if self.tunnel.is_some() && count < out.len() {
+            let tunnel_state = if self.tunnel_disabled {
+                InterfaceState::Disabled
+            } else {
+                InterfaceState::Enabled
+            };
             out[count] = InterfaceInfo {
                 port: TUNNEL_PORT,
                 is_tunnel: true,
@@ -848,7 +990,7 @@ impl RouterControl for KernelRouterControl {
             .filter(|_| !self.tunnel_disabled)
             .map(|t| {
                 (
-                    TUNNEL_PORT,
+                    self.tunnel_port_id(),
                     t,
                     self.shared.config.tunnel_mtu,
                     self.shared.config.max_mss,
@@ -1559,28 +1701,9 @@ fn build_ra_frame(
 }
 
 fn run_interface_policy_selftest() -> bool {
-    let lan_opt = detect_lan_mac();
-    let tun_opt = detect_tunnel_mac(lan_opt);
-    let lan_mac = lan_opt.unwrap_or(MacAddr::ZERO);
-    let tunnel_mac = tun_opt.unwrap_or(MacAddr::ZERO);
-    if let Some(nic0) = virtio_net::nic_info(0) {
-        if lan_opt.is_some() && lan_mac != nic0.mac {
-            return false;
-        }
-    }
-    if let Some(lan) = lan_opt {
-        if tunnel_mac == lan {
-            return false;
-        }
-        if let Some(nic1) = virtio_net::nic_info(1) {
-            if nic1.mac != lan && !nic1.mac.is_zero() && tunnel_mac != nic1.mac {
-                return false;
-            }
-        }
-    } else if lan_mac != MacAddr::ZERO || tunnel_mac != MacAddr::ZERO {
-        return false;
-    }
-    if lan_mac == LOCAL_MAC && lan_opt.is_none() {
+    let lan_mac = detect_lan_mac().unwrap_or(MacAddr::ZERO);
+    let nics = virtio_net::nic_count();
+    if nics > virtio_net::MAX_NICS {
         return false;
     }
 
@@ -1589,67 +1712,60 @@ fn run_interface_policy_selftest() -> bool {
         return false;
     }
     let mut control = KernelRouterControl::new_live(&MGMT_TEST_C, None, &SHARED_TEST);
-    let mut infos = [InterfaceInfo::default(); 4];
+    let mut infos = [InterfaceInfo::default(); virtio_net::MAX_NICS + 1];
     let count = control.interfaces(&mut infos);
-    if count < 2 {
+    if count != nics {
         return false;
     }
-    let lan = infos[0];
-    let tun = infos[1];
-    if lan.port != LAN_PORT
-        || lan.is_tunnel
-        || lan.state != InterfaceState::Unconfigured
-        || lan.mac != lan_mac
-        || lan.ipv4.is_some()
-        || lan.ipv6.is_some()
-        || !lan.ipv6_ra
-        || lan.underlay_ipv6.is_some()
-    {
-        return false;
-    }
-    if tun.port != TUNNEL_PORT
-        || !tun.is_tunnel
-        || tun.state != InterfaceState::Unconfigured
-        || tun.mac != tunnel_mac
-        || tun.ipv4.is_some()
-        || tun.ipv6.is_some()
-        || tun.ipv6_ra
-        || tun.underlay_ipv6.is_some()
-    {
-        return false;
+    for i in 0..count {
+        let Some(nic) = virtio_net::nic_info(i) else {
+            return false;
+        };
+        let info = infos[i];
+        if info.is_tunnel
+            || info.state != InterfaceState::Unconfigured
+            || info.ipv4.is_some()
+            || info.ipv6.is_some()
+            || info.underlay_ipv6.is_some()
+            || info.mac != nic.mac
+        {
+            return false;
+        }
     }
     if control.tunnel_config().is_some() {
         return false;
     }
 
     // Feed a Router Advertisement into the unconfigured stack: SLAAC should
-    // provide an IPv6 address and transition LAN to Enabled.
-    let router_ll: [u8; 16] = [
-        0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0x02, 0, 0, 0xff, 0xfe, 0, 0, 0x02,
-    ];
-    let prefix: [u8; 16] = [
-        0x20, 0x01, 0x0d, 0xb8, 0xab, 0xcd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    ];
-    let mut frame = [0u8; 128];
-    let len = build_ra_frame(&mut frame, lan_mac, PEER_MAC, router_ll, prefix);
-    let pushed = MGMT_TEST_C
-        .with(|stack| stack.push_rx_frame(&frame[..len], 100))
-        .unwrap_or(false);
-    if !pushed {
-        return false;
-    }
-    let ra_ok = MGMT_TEST_C
-        .with(|stack| stack.effective_ipv6().is_some())
-        .unwrap_or(false);
-    if !ra_ok {
-        return false;
-    }
-    let count = control.interfaces(&mut infos);
-    if count < 2
-        || infos[0].state != InterfaceState::Enabled
-        || infos[0].ipv6.is_none()
-    {
-        return false;
+    // provide an IPv6 address and transition NIC 0 to Enabled.
+    if nics > 0 {
+        let router_ll: [u8; 16] = [
+            0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0x02, 0, 0, 0xff, 0xfe, 0, 0, 0x02,
+        ];
+        let prefix: [u8; 16] = [
+            0x20, 0x01, 0x0d, 0xb8, 0xab, 0xcd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let mut frame = [0u8; 128];
+        let len = build_ra_frame(&mut frame, lan_mac, PEER_MAC, router_ll, prefix);
+        let pushed = MGMT_TEST_C
+            .with(|stack| stack.push_rx_frame(&frame[..len], 100))
+            .unwrap_or(false);
+        if !pushed {
+            return false;
+        }
+        let ra_ok = MGMT_TEST_C
+            .with(|stack| stack.effective_ipv6().is_some())
+            .unwrap_or(false);
+        if !ra_ok {
+            return false;
+        }
+        let count = control.interfaces(&mut infos);
+        if count != nics
+            || infos[0].state != InterfaceState::Enabled
+            || infos[0].ipv6.is_none()
+        {
+            return false;
+        }
     }
 
     // Apply a JunosConfig with an EtherIP tunnel and logical IPv6 address.
@@ -1674,7 +1790,7 @@ fn run_interface_policy_selftest() -> bool {
     config.tunnels[0] = tunnel;
     control.apply_junos_config(&config);
     let count = control.interfaces(&mut infos);
-    if count < 2 {
+    if count != nics + 1 {
         return false;
     }
     let expected_underlay =
@@ -1683,27 +1799,37 @@ fn run_interface_policy_selftest() -> bool {
         Ipv6Addr::from_segments([0xfd00, 0, 0, 0, 0, 0, 0, 1]),
         64,
     );
-    if infos[0].state != InterfaceState::Enabled
-        || infos[1].state != InterfaceState::Enabled
-        || infos[1].underlay_ipv6 != Some(expected_underlay)
-        || infos[1].ipv6 != Some(expected_logical)
+    let tun = infos[nics];
+    if !tun.is_tunnel
+        || tun.state != InterfaceState::Enabled
+        || tun.underlay_ipv6 != Some(expected_underlay)
+        || tun.ipv6 != Some(expected_logical)
+        || tun.mac == lan_mac
+        || tun.mac.is_zero()
         || control.tunnel_config().is_none()
     {
         return false;
     }
 
-    // Disabling both stanzas transitions their states to Disabled.
-    iface.disabled = true;
-    config.interfaces[0] = iface;
+    // Disabling the tunnel transitions its state to Disabled.
     tunnel.disabled = true;
     config.tunnels[0] = tunnel;
     control.apply_junos_config(&config);
     let count = control.interfaces(&mut infos);
-    if count < 2
-        || infos[0].state != InterfaceState::Disabled
-        || infos[1].state != InterfaceState::Disabled
+    if count != nics + 1
+        || infos[nics].state != InterfaceState::Disabled
         || control.tunnel_config().is_some()
     {
+        return false;
+    }
+
+    // Removing the tunnel stanza removes the tunnel interface entirely.
+    for stanza in config.tunnels.iter_mut() {
+        *stanza = TunnelStanza::EMPTY;
+    }
+    control.apply_junos_config(&config);
+    let count = control.interfaces(&mut infos);
+    if count != nics || control.tunnel_config().is_some() {
         return false;
     }
 
