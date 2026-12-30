@@ -5,7 +5,7 @@
 
 use crate::checksum::{finalize_checksum, ipv4_header_checksum, ones_complement_sum};
 use crate::routing::{Ipv4Addr, Ipv4Cidr, Ipv6Cidr, NeighborTable, RoutingTable};
-use crate::types::{Ipv6Addr, MacAddr, PacketBuf, RouterError, MAX_PACKET_SIZE};
+use crate::types::{Ipv6Addr, MacAddr, PacketBuf, PortId, RouterError, MAX_PACKET_SIZE};
 use smoltcp::iface::{Config, Interface, PollResult, Route, SocketHandle, SocketSet, SocketStorage};
 use smoltcp::phy::{ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::{icmp, tcp};
@@ -262,6 +262,8 @@ pub struct StackConfig {
     pub gateway_v6: Option<Ipv6Addr>,
     pub ping_ident: u16,
     pub aging_ticks: u64,
+    /// Whether IPv6 Router Advertisements are accepted for SLAAC autoconfiguration.
+    pub ipv6_ra_autoconf: bool,
 }
 
 impl StackConfig {
@@ -275,7 +277,30 @@ impl StackConfig {
             gateway_v6: None,
             ping_ident: DEFAULT_PING_IDENT,
             aging_ticks: DEFAULT_AGING_TICKS,
+            ipv6_ra_autoconf: true,
         }
+    }
+
+    /// Create a configuration with no static IPv4 or IPv6 addresses. The link-local
+    /// IPv6 address is still derived from `mac`, and IPv6 RA/SLAAC autoconfiguration
+    /// is enabled.
+    pub const fn unconfigured(mac: MacAddr) -> Self {
+        Self {
+            mac,
+            ipv4: Ipv4Cidr::new(Ipv4Addr::UNSPECIFIED, 0),
+            ipv6: Ipv6Cidr::new(Ipv6Addr::UNSPECIFIED, 0),
+            link_local: None,
+            gateway_v4: None,
+            gateway_v6: None,
+            ping_ident: DEFAULT_PING_IDENT,
+            aging_ticks: DEFAULT_AGING_TICKS,
+            ipv6_ra_autoconf: true,
+        }
+    }
+
+    pub const fn with_ipv6_ra_autoconf(mut self, enabled: bool) -> Self {
+        self.ipv6_ra_autoconf = enabled;
+        self
     }
 
     pub const fn with_gateway_v4(mut self, gateway: Ipv4Addr) -> Self {
@@ -429,6 +454,9 @@ pub struct ManagementStack<'a> {
     config: StackConfig,
     link_local: Ipv6Addr,
     assigned_v6: Ipv6Addr,
+    ra_autoconf_enabled: bool,
+    ra_ipv6: Option<Ipv6Cidr>,
+    ra_router: Option<Ipv6Addr>,
     pending_pings: [PendingPing; MAX_PENDING_PINGS],
     next_ping_slot: usize,
     pending_replies: [PendingReply; MAX_PENDING_REPLIES],
@@ -492,10 +520,12 @@ impl<'a> ManagementStack<'a> {
 
         let v4_prefix = config.ipv4.prefix_len.min(32);
         iface.update_ip_addrs(|addrs| {
-            let _ = addrs.push(IpCidr::Ipv4(smoltcp::wire::Ipv4Cidr::new(
-                smoltcp_v4(config.ipv4.addr),
-                v4_prefix,
-            )));
+            if config.ipv4.addr != Ipv4Addr::UNSPECIFIED {
+                let _ = addrs.push(IpCidr::Ipv4(smoltcp::wire::Ipv4Cidr::new(
+                    smoltcp_v4(config.ipv4.addr),
+                    v4_prefix,
+                )));
+            }
             let _ = addrs.push(IpCidr::Ipv6(smoltcp::wire::Ipv6Cidr::new(
                 smoltcp_v6(assigned_v6),
                 v6_prefix,
@@ -544,6 +574,9 @@ impl<'a> ManagementStack<'a> {
             config,
             link_local,
             assigned_v6,
+            ra_autoconf_enabled: config.ipv6_ra_autoconf,
+            ra_ipv6: None,
+            ra_router: None,
             pending_pings: [PendingPing::EMPTY; MAX_PENDING_PINGS],
             next_ping_slot: 0,
             pending_replies: [PendingReply::EMPTY; MAX_PENDING_REPLIES],
@@ -566,6 +599,94 @@ impl<'a> ManagementStack<'a> {
     /// The effective link-local IPv6 address (explicit or derived from MAC).
     pub fn link_local_ipv6(&self) -> Ipv6Addr {
         self.link_local
+    }
+
+    pub fn ipv6_ra_autoconf(&self) -> bool {
+        self.ra_autoconf_enabled
+    }
+
+    pub fn set_ipv6_ra_autoconf(&mut self, enabled: bool) {
+        self.ra_autoconf_enabled = enabled;
+        if !enabled {
+            self.ra_ipv6 = None;
+            if self.ra_router.take().is_some() {
+                self.iface.routes_mut().remove_default_ipv6_route();
+                self.routing
+                    .del_v6(Ipv6Cidr::new(Ipv6Addr::UNSPECIFIED, 0));
+            }
+            self.sync_iface_addrs();
+        }
+    }
+
+    pub fn ra_ipv6(&self) -> Option<Ipv6Cidr> {
+        self.ra_ipv6
+    }
+
+    pub fn ra_router(&self) -> Option<Ipv6Addr> {
+        self.ra_router
+    }
+
+    pub fn effective_ipv4(&self) -> Option<Ipv4Cidr> {
+        if self.config.ipv4.addr != Ipv4Addr::UNSPECIFIED && self.config.ipv4.prefix_len > 0 {
+            Some(self.config.ipv4)
+        } else {
+            None
+        }
+    }
+
+    pub fn effective_ipv6(&self) -> Option<Ipv6Cidr> {
+        if self.config.ipv6.addr != Ipv6Addr::UNSPECIFIED && self.config.ipv6.prefix_len > 0 {
+            Some(self.config.ipv6)
+        } else {
+            self.ra_ipv6
+        }
+    }
+
+    pub fn set_ipv4(&mut self, cidr: Option<Ipv4Cidr>) {
+        self.config.ipv4 =
+            cidr.unwrap_or_else(|| Ipv4Cidr::new(Ipv4Addr::UNSPECIFIED, 0));
+        self.sync_iface_addrs();
+    }
+
+    pub fn set_ipv6(&mut self, cidr: Option<Ipv6Cidr>) {
+        self.config.ipv6 =
+            cidr.unwrap_or_else(|| Ipv6Cidr::new(Ipv6Addr::UNSPECIFIED, 0));
+        self.sync_iface_addrs();
+    }
+
+    fn sync_iface_addrs(&mut self) {
+        let (assigned_v6, v6_prefix) = if self.config.ipv6.addr != Ipv6Addr::UNSPECIFIED {
+            (
+                self.config.ipv6.addr,
+                self.config.ipv6.prefix_len.min(128),
+            )
+        } else if let Some(ra) = self.ra_ipv6 {
+            (ra.addr, ra.prefix_len.min(128))
+        } else {
+            (self.link_local, 64u8)
+        };
+        self.assigned_v6 = assigned_v6;
+        let v4 = if self.config.ipv4.addr != Ipv4Addr::UNSPECIFIED {
+            Some((
+                self.config.ipv4.addr,
+                self.config.ipv4.prefix_len.min(32),
+            ))
+        } else {
+            None
+        };
+        self.iface.update_ip_addrs(|addrs| {
+            addrs.clear();
+            if let Some((addr, prefix)) = v4 {
+                let _ = addrs.push(IpCidr::Ipv4(smoltcp::wire::Ipv4Cidr::new(
+                    smoltcp_v4(addr),
+                    prefix,
+                )));
+            }
+            let _ = addrs.push(IpCidr::Ipv6(smoltcp::wire::Ipv6Cidr::new(
+                smoltcp_v6(assigned_v6),
+                v6_prefix,
+            )));
+        });
     }
 
     pub fn routing(&self) -> &RoutingTable {
@@ -614,6 +735,7 @@ impl<'a> ManagementStack<'a> {
     /// the ARP/NDP neighbor table before being queued for smoltcp.
     pub fn push_rx_frame(&mut self, frame: &[u8], now_tick: u64) -> bool {
         self.neighbors.snoop_eth_frame(frame, now_tick);
+        self.handle_router_advertisement(frame, now_tick);
         self.handle_icmp_echo(frame);
         self.proxy_ndp_solicit(frame);
         self.device.push_rx(frame)
@@ -890,6 +1012,149 @@ impl<'a> ManagementStack<'a> {
             if let Some(len) = build_echo_reply(frame, &info, self.config.mac.0, &mut reply) {
                 self.device.push_tx(&reply[..len]);
             }
+        }
+    }
+
+    /// Send an ICMPv6 Router Solicitation (Type 133) to the all-routers
+    /// multicast address `ff02::2`.
+    pub fn send_router_solicitation(&mut self) -> bool {
+        let mut frame = [0u8; 70];
+        // Ethernet header.
+        frame[0..6].copy_from_slice(&[0x33, 0x33, 0x00, 0x00, 0x00, 0x02]);
+        frame[6..12].copy_from_slice(&self.config.mac.0);
+        frame[12..14].copy_from_slice(&0x86DDu16.to_be_bytes());
+
+        let dst_v6: [u8; 16] = [
+            0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00, 0x02,
+        ];
+        let src_v6 = self.link_local.0;
+
+        // IPv6 header.
+        let ip = &mut frame[14..54];
+        ip[0] = 0x60;
+        ip[4..6].copy_from_slice(&16u16.to_be_bytes());
+        ip[6] = 58;
+        ip[7] = 255;
+        ip[8..24].copy_from_slice(&src_v6);
+        ip[24..40].copy_from_slice(&dst_v6);
+
+        // ICMPv6 Router Solicitation with Source Link-Layer Address option.
+        let icmp = &mut frame[54..70];
+        icmp[0] = 133;
+        icmp[1] = 0;
+        icmp[2] = 0;
+        icmp[3] = 0;
+        icmp[4..8].copy_from_slice(&[0, 0, 0, 0]);
+        icmp[8] = 1; // Source Link-Layer Address option
+        icmp[9] = 1; // Length in units of 8 bytes
+        icmp[10..16].copy_from_slice(&self.config.mac.0);
+        let csum = icmpv6_checksum(&src_v6, &dst_v6, icmp);
+        icmp[2..4].copy_from_slice(&csum.to_be_bytes());
+
+        self.device.push_tx(&frame)
+    }
+
+    fn handle_router_advertisement(&mut self, frame: &[u8], now_tick: u64) {
+        if !self.ra_autoconf_enabled {
+            return;
+        }
+        if frame.len() < 14 + 40 + 16 {
+            return;
+        }
+        if u16::from_be_bytes([frame[12], frame[13]]) != 0x86DD {
+            return;
+        }
+        let ip = &frame[14..];
+        if (ip[0] >> 4) != 6 || ip[6] != 58 || ip[7] != 255 {
+            return;
+        }
+        let payload_len = u16::from_be_bytes([ip[4], ip[5]]) as usize;
+        if payload_len < 16 || 14 + 40 + payload_len > frame.len() {
+            return;
+        }
+        let mut src_bytes = [0u8; 16];
+        src_bytes.copy_from_slice(&ip[8..24]);
+        let mut dst_bytes = [0u8; 16];
+        dst_bytes.copy_from_slice(&ip[24..40]);
+        let router_src = Ipv6Addr::new(src_bytes);
+        if !is_link_local_v6(router_src) {
+            return;
+        }
+        let icmp = &ip[40..40 + payload_len];
+        if icmp[0] != 134 || icmp[1] != 0 {
+            return;
+        }
+        if icmpv6_checksum(&src_bytes, &dst_bytes, icmp) != 0 {
+            return;
+        }
+        let router_lifetime = u16::from_be_bytes([icmp[6], icmp[7]]);
+
+        let mut off = 16usize;
+        while off + 2 <= icmp.len() {
+            let opt_type = icmp[off];
+            let opt_units = icmp[off + 1] as usize;
+            if opt_units == 0 {
+                break;
+            }
+            let opt_len = opt_units * 8;
+            if off + opt_len > icmp.len() {
+                break;
+            }
+            if opt_type == 1 && opt_len >= 8 {
+                let mut mac_bytes = [0u8; 6];
+                mac_bytes.copy_from_slice(&icmp[off + 2..off + 8]);
+                self.neighbors.update_ndp(
+                    router_src,
+                    MacAddr::new(mac_bytes),
+                    now_tick,
+                );
+            } else if opt_type == 3 && opt_len >= 32 {
+                let prefix_len = icmp[off + 2];
+                let flags = icmp[off + 3];
+                let valid_lifetime = u32::from_be_bytes([
+                    icmp[off + 4],
+                    icmp[off + 5],
+                    icmp[off + 6],
+                    icmp[off + 7],
+                ]);
+                let prefix_bytes = &icmp[off + 16..off + 32];
+                let is_link_local_prefix =
+                    prefix_bytes[0] == 0xfe && (prefix_bytes[1] & 0xc0) == 0x80;
+                let is_multicast_prefix = prefix_bytes[0] == 0xff;
+                if (flags & 0x40) != 0
+                    && prefix_len == 64
+                    && valid_lifetime > 0
+                    && !is_link_local_prefix
+                    && !is_multicast_prefix
+                {
+                    let mut slaac_bytes = [0u8; 16];
+                    slaac_bytes[0..8].copy_from_slice(&prefix_bytes[0..8]);
+                    slaac_bytes[8..16].copy_from_slice(&self.link_local.0[8..16]);
+                    self.ra_ipv6 =
+                        Some(Ipv6Cidr::new(Ipv6Addr::new(slaac_bytes), 64));
+                    self.sync_iface_addrs();
+                }
+            }
+            off += opt_len;
+        }
+
+        if router_lifetime > 0 {
+            self.ra_router = Some(router_src);
+            let _ = self
+                .iface
+                .routes_mut()
+                .add_default_ipv6_route(smoltcp_v6(router_src));
+            let _ = self.routing.add_v6(
+                Ipv6Cidr::new(Ipv6Addr::UNSPECIFIED, 0),
+                Some(router_src),
+                PortId(0),
+                100,
+            );
+        } else if self.ra_router == Some(router_src) {
+            self.ra_router = None;
+            self.iface.routes_mut().remove_default_ipv6_route();
+            self.routing
+                .del_v6(Ipv6Cidr::new(Ipv6Addr::UNSPECIFIED, 0));
         }
     }
 
@@ -1293,6 +1558,296 @@ mod tests {
             pump(a, b, now, now as u64);
             now += 10;
         }
+    }
+
+    fn build_ra(
+        out: &mut [u8],
+        eth_dst: [u8; 6],
+        eth_src: [u8; 6],
+        src_v6: [u8; 16],
+        hop_limit: u8,
+        router_lifetime: u16,
+        options: &[u8],
+    ) -> usize {
+        let icmp_len = 16 + options.len();
+        let total = 14 + 40 + icmp_len;
+        out[..total].fill(0);
+        out[0..6].copy_from_slice(&eth_dst);
+        out[6..12].copy_from_slice(&eth_src);
+        out[12..14].copy_from_slice(&0x86DDu16.to_be_bytes());
+        let ip = &mut out[14..54];
+        ip[0] = 0x60;
+        ip[4..6].copy_from_slice(&(icmp_len as u16).to_be_bytes());
+        ip[6] = 58;
+        ip[7] = hop_limit;
+        ip[8..24].copy_from_slice(&src_v6);
+        ip[24..40].copy_from_slice(&[
+            0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00, 0x01,
+        ]);
+        let icmp = &mut out[54..54 + icmp_len];
+        icmp[0] = 134;
+        icmp[1] = 0;
+        icmp[4] = 64;
+        icmp[6..8].copy_from_slice(&router_lifetime.to_be_bytes());
+        icmp[16..16 + options.len()].copy_from_slice(options);
+        let dst = [
+            0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00, 0x01,
+        ];
+        let csum = icmpv6_checksum(&src_v6, &dst, icmp);
+        icmp[2..4].copy_from_slice(&csum.to_be_bytes());
+        total
+    }
+
+    fn pio_option(prefix: [u8; 16], prefix_len: u8, flags: u8, valid_lifetime: u32) -> [u8; 32] {
+        let mut opt = [0u8; 32];
+        opt[0] = 3;
+        opt[1] = 4;
+        opt[2] = prefix_len;
+        opt[3] = flags;
+        opt[4..8].copy_from_slice(&valid_lifetime.to_be_bytes());
+        opt[16..32].copy_from_slice(&prefix);
+        opt
+    }
+
+    fn sllao_option(mac: [u8; 6]) -> [u8; 8] {
+        let mut opt = [0u8; 8];
+        opt[0] = 1;
+        opt[1] = 1;
+        opt[2..8].copy_from_slice(&mac);
+        opt
+    }
+
+    fn ra_slaac_addr(prefix: [u8; 16], mac: MacAddr) -> Ipv6Addr {
+        let ll = link_local_from_mac(mac);
+        let mut bytes = [0u8; 16];
+        bytes[0..8].copy_from_slice(&prefix[0..8]);
+        bytes[8..16].copy_from_slice(&ll.0[8..16]);
+        Ipv6Addr::new(bytes)
+    }
+
+    #[test]
+    fn router_solicitation_frame_format() {
+        let mut storage = StackStorage::new();
+        let mut stack = ManagementStack::new(&mut storage, StackConfig::unconfigured(MAC_A));
+        assert!(stack.send_router_solicitation());
+        let packet = stack.pop_tx_frame().expect("expected RS frame");
+        let frame = packet.as_slice();
+        assert_eq!(frame.len(), 70);
+        assert_eq!(&frame[0..6], &[0x33, 0x33, 0x00, 0x00, 0x00, 0x02]);
+        assert_eq!(&frame[6..12], &MAC_A.0);
+        assert_eq!(u16::from_be_bytes([frame[12], frame[13]]), 0x86DD);
+        let ip = &frame[14..54];
+        assert_eq!(ip[0] >> 4, 6);
+        assert_eq!(u16::from_be_bytes([ip[4], ip[5]]), 16);
+        assert_eq!(ip[6], 58);
+        assert_eq!(ip[7], 255);
+        let ll = link_local_from_mac(MAC_A);
+        assert_eq!(&ip[8..24], &ll.0);
+        let dst = [
+            0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00, 0x02,
+        ];
+        assert_eq!(&ip[24..40], &dst);
+        let icmp = &frame[54..70];
+        assert_eq!(icmp[0], 133);
+        assert_eq!(icmp[1], 0);
+        assert_eq!(&icmp[4..8], &[0, 0, 0, 0]);
+        assert_eq!(icmp[8], 1);
+        assert_eq!(icmp[9], 1);
+        assert_eq!(&icmp[10..16], &MAC_A.0);
+        let mut zeroed = [0u8; 16];
+        zeroed.copy_from_slice(icmp);
+        zeroed[2] = 0;
+        zeroed[3] = 0;
+        let csum = icmpv6_checksum(&ll.0, &dst, &zeroed);
+        assert_eq!(u16::from_be_bytes([icmp[2], icmp[3]]), csum);
+    }
+
+    #[test]
+    fn router_advertisement_slaac_and_default_route() {
+        let mut storage = StackStorage::new();
+        let mut stack = ManagementStack::new(&mut storage, StackConfig::unconfigured(MAC_A));
+        assert_eq!(stack.effective_ipv4(), None);
+        assert_eq!(stack.effective_ipv6(), None);
+        assert_eq!(stack.ra_ipv6(), None);
+        assert_eq!(stack.ra_router(), None);
+
+        let router_ll: [u8; 16] = [
+            0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0x02, 0, 0, 0xff, 0xfe, 0, 0, 0x02,
+        ];
+        let prefix: [u8; 16] = [
+            0x20, 0x01, 0x0d, 0xb8, 0xab, 0xcd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let pio = pio_option(prefix, 64, 0x40, 3600);
+        let sllao = sllao_option(MAC_B.0);
+        let mut opts = [0u8; 40];
+        opts[0..8].copy_from_slice(&sllao);
+        opts[8..40].copy_from_slice(&pio);
+        let mut frame = [0u8; 128];
+        let len = build_ra(
+            &mut frame,
+            MAC_A.0,
+            MAC_B.0,
+            router_ll,
+            255,
+            1800,
+            &opts,
+        );
+        assert!(stack.push_rx_frame(&frame[..len], 100));
+
+        let expected_addr = ra_slaac_addr(prefix, MAC_A);
+        let expected = Ipv6Cidr::new(expected_addr, 64);
+        assert_eq!(stack.ra_ipv6(), Some(expected));
+        assert_eq!(stack.effective_ipv6(), Some(expected));
+        assert_eq!(stack.ra_router(), Some(Ipv6Addr::new(router_ll)));
+        assert_eq!(
+            stack.neighbors().lookup_ndp(Ipv6Addr::new(router_ll)),
+            Some(MAC_B)
+        );
+        let probe = Ipv6Addr::new([
+            0x20, 0x01, 0x0d, 0xb8, 0xab, 0xcd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x99,
+        ]);
+        let route = stack
+            .routing()
+            .lookup_v6(probe)
+            .expect("expected default IPv6 route");
+        assert_eq!(route.dest, Ipv6Cidr::new(Ipv6Addr::UNSPECIFIED, 0));
+        assert_eq!(route.next_hop, Some(Ipv6Addr::new(router_ll)));
+    }
+
+    #[test]
+    fn router_advertisement_rejects_invalid_fields() {
+        let router_ll: [u8; 16] = [
+            0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0x02, 0, 0, 0xff, 0xfe, 0, 0, 0x02,
+        ];
+        let bad_src: [u8; 16] = [
+            0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+        ];
+        let prefix: [u8; 16] = [
+            0x20, 0x01, 0x0d, 0xb8, 0xab, 0xcd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let mut storage = StackStorage::new();
+        let mut stack = ManagementStack::new(&mut storage, StackConfig::unconfigured(MAC_A));
+        let mut frame = [0u8; 128];
+
+        // hop_limit != 255
+        let pio = pio_option(prefix, 64, 0x40, 3600);
+        let sllao = sllao_option(MAC_B.0);
+        let mut opts = [0u8; 40];
+        opts[0..8].copy_from_slice(&sllao);
+        opts[8..40].copy_from_slice(&pio);
+        let len = build_ra(
+            &mut frame, MAC_A.0, MAC_B.0, router_ll, 64, 1800, &opts,
+        );
+        let _ = stack.push_rx_frame(&frame[..len], 100);
+        assert_eq!(stack.ra_ipv6(), None);
+        assert_eq!(stack.ra_router(), None);
+
+        // non-link-local source
+        let len = build_ra(
+            &mut frame, MAC_A.0, MAC_B.0, bad_src, 255, 1800, &opts,
+        );
+        let _ = stack.push_rx_frame(&frame[..len], 100);
+        assert_eq!(stack.ra_ipv6(), None);
+        assert_eq!(stack.ra_router(), None);
+
+        // A flag unset
+        let no_a = pio_option(prefix, 64, 0x00, 3600);
+        opts[8..40].copy_from_slice(&no_a);
+        let len = build_ra(
+            &mut frame, MAC_A.0, MAC_B.0, router_ll, 255, 1800, &opts,
+        );
+        let _ = stack.push_rx_frame(&frame[..len], 100);
+        assert_eq!(stack.ra_ipv6(), None);
+        assert_eq!(stack.effective_ipv6(), None);
+
+        // prefix_len != 64
+        let bad_len = pio_option(prefix, 48, 0x40, 3600);
+        opts[8..40].copy_from_slice(&bad_len);
+        let len = build_ra(
+            &mut frame, MAC_A.0, MAC_B.0, router_ll, 255, 1800, &opts,
+        );
+        let _ = stack.push_rx_frame(&frame[..len], 100);
+        assert_eq!(stack.ra_ipv6(), None);
+        assert_eq!(stack.effective_ipv6(), None);
+    }
+
+    #[test]
+    fn router_advertisement_disable_autoconf() {
+        let router_ll: [u8; 16] = [
+            0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0x02, 0, 0, 0xff, 0xfe, 0, 0, 0x02,
+        ];
+        let prefix: [u8; 16] = [
+            0x20, 0x01, 0x0d, 0xb8, 0xab, 0xcd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let pio = pio_option(prefix, 64, 0x40, 3600);
+        let sllao = sllao_option(MAC_B.0);
+        let mut opts = [0u8; 40];
+        opts[0..8].copy_from_slice(&sllao);
+        opts[8..40].copy_from_slice(&pio);
+        let mut frame = [0u8; 128];
+        let len = build_ra(
+            &mut frame, MAC_A.0, MAC_B.0, router_ll, 255, 1800, &opts,
+        );
+
+        let mut storage = StackStorage::new();
+        let mut stack = ManagementStack::new(&mut storage, StackConfig::unconfigured(MAC_A));
+        assert!(stack.ipv6_ra_autoconf());
+        assert!(stack.push_rx_frame(&frame[..len], 100));
+        assert!(stack.ra_ipv6().is_some());
+        assert!(stack.ra_router().is_some());
+
+        stack.set_ipv6_ra_autoconf(false);
+        assert!(!stack.ipv6_ra_autoconf());
+        assert_eq!(stack.ra_ipv6(), None);
+        assert_eq!(stack.ra_router(), None);
+        assert_eq!(stack.effective_ipv6(), None);
+
+        assert!(stack.push_rx_frame(&frame[..len], 200));
+        assert_eq!(stack.ra_ipv6(), None);
+        assert_eq!(stack.ra_router(), None);
+
+        // Builder disables RA from the start.
+        let mut storage2 = StackStorage::new();
+        let mut stack2 = ManagementStack::new(
+            &mut storage2,
+            StackConfig::unconfigured(MAC_A).with_ipv6_ra_autoconf(false),
+        );
+        assert!(!stack2.ipv6_ra_autoconf());
+        assert!(stack2.push_rx_frame(&frame[..len], 100));
+        assert_eq!(stack2.ra_ipv6(), None);
+    }
+
+    #[test]
+    fn router_advertisement_zero_lifetime_clears_router() {
+        let router_ll: [u8; 16] = [
+            0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0x02, 0, 0, 0xff, 0xfe, 0, 0, 0x02,
+        ];
+        let prefix: [u8; 16] = [
+            0x20, 0x01, 0x0d, 0xb8, 0xab, 0xcd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let pio = pio_option(prefix, 64, 0x40, 3600);
+        let sllao = sllao_option(MAC_B.0);
+        let mut opts = [0u8; 40];
+        opts[0..8].copy_from_slice(&sllao);
+        opts[8..40].copy_from_slice(&pio);
+        let mut frame = [0u8; 128];
+        let len = build_ra(
+            &mut frame, MAC_A.0, MAC_B.0, router_ll, 255, 1800, &opts,
+        );
+
+        let mut storage = StackStorage::new();
+        let mut stack = ManagementStack::new(&mut storage, StackConfig::unconfigured(MAC_A));
+        assert!(stack.push_rx_frame(&frame[..len], 100));
+        assert_eq!(stack.ra_router(), Some(Ipv6Addr::new(router_ll)));
+        let probe = Ipv6Addr::new([
+            0x20, 0x01, 0x0d, 0xb8, 0xab, 0xcd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x99,
+        ]);
+        assert!(stack.routing().lookup_v6(probe).is_some());
+
+        let len = build_ra(&mut frame, MAC_A.0, MAC_B.0, router_ll, 255, 0, &[]);
+        assert!(stack.push_rx_frame(&frame[..len], 200));
+        assert_eq!(stack.ra_router(), None);
+        assert!(stack.routing().lookup_v6(probe).is_none());
     }
 
     #[test]

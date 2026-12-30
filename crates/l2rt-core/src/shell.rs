@@ -121,14 +121,37 @@ pub struct SystemStatus {
     pub ssh_authenticated: bool,
 }
 
+/// Administrative and configuration state of a router interface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InterfaceState {
+    #[default]
+    Unconfigured,
+    Enabled,
+    Disabled,
+}
+
+impl InterfaceState {
+    #[inline]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Unconfigured => "unconfigured",
+            Self::Enabled => "enabled",
+            Self::Disabled => "disabled",
+        }
+    }
+}
+
 /// Description of a router interface/port.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct InterfaceInfo {
     pub port: PortId,
     pub is_tunnel: bool,
+    pub state: InterfaceState,
     pub mac: MacAddr,
     pub ipv4: Option<Ipv4Cidr>,
     pub ipv6: Option<Ipv6Cidr>,
+    pub ipv6_ra: bool,
+    pub underlay_ipv6: Option<Ipv6Addr>,
 }
 
 /// Control interface implemented by serial, SSH, and test backends.
@@ -403,7 +426,13 @@ fn cmd_interfaces(ctrl: &dyn RouterControl, out: &mut ShellOutput) -> fmt::Resul
     }
     for info in infos.iter().take(count) {
         let kind = if info.is_tunnel { "tunnel" } else { "lan" };
-        write!(out, "Port {} ({}): mac ", info.port.0, kind)?;
+        write!(
+            out,
+            "Port {} ({}) [{}]: mac ",
+            info.port.0,
+            kind,
+            info.state.as_str()
+        )?;
         write_mac(out, info.mac)?;
         write!(out, " ipv4 ")?;
         match info.ipv4 {
@@ -414,6 +443,16 @@ fn cmd_interfaces(ctrl: &dyn RouterControl, out: &mut ShellOutput) -> fmt::Resul
         match info.ipv6 {
             Some(cidr) => write!(out, "{}", cidr)?,
             None => write!(out, "-")?,
+        }
+        if info.ipv6_ra {
+            write!(out, " (ra)")?;
+        }
+        if info.is_tunnel {
+            write!(out, " underlay ")?;
+            match info.underlay_ipv6 {
+                Some(addr) => write!(out, "{}", addr)?,
+                None => write!(out, "-")?,
+            }
         }
         writeln!(out)?;
     }
@@ -651,7 +690,7 @@ fn cmd_tunnel(ctrl: &dyn RouterControl, out: &mut ShellOutput) -> fmt::Result {
     writeln!(out, "Tunnel port {}", port.0)?;
     writeln!(
         out,
-        "  local {} remote {}",
+        "  underlay local {} remote {}",
         config.local_ipv6, config.remote_ipv6
     )?;
     write!(out, "  local mac ")?;
@@ -800,19 +839,25 @@ mod tests {
             mock.interfaces.push(InterfaceInfo {
                 port: PortId(0),
                 is_tunnel: false,
+                state: InterfaceState::Enabled,
                 mac,
                 ipv4: Some(Ipv4Cidr::new(Ipv4Addr::new(192, 168, 1, 1), 24)),
                 ipv6: Some(Ipv6Cidr::new(
                     Ipv6Addr::from_segments([0x2001, 0x0db8, 0, 0, 0, 0, 0, 1]),
                     64,
                 )),
+                ipv6_ra: false,
+                underlay_ipv6: None,
             });
             mock.interfaces.push(InterfaceInfo {
                 port: PortId(1),
                 is_tunnel: true,
+                state: InterfaceState::Enabled,
                 mac: MacAddr::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x02]),
                 ipv4: None,
                 ipv6: None,
+                ipv6_ra: false,
+                underlay_ipv6: Some(Ipv6Addr::from_segments([0x2001, 0x0db8, 0, 0, 0, 0, 0, 1])),
             });
             mock.fdb.push(FdbEntry {
                 mac,
@@ -1642,5 +1687,69 @@ mod tests {
         let action = shell.feed_bytes(b"sh\x01ow\x1b status\t\r", &mut ctrl, &mut out);
         assert_eq!(action, ShellAction::Continue);
         assert!(out.as_str().contains("Online cores: 4"));
+    }
+
+    #[test]
+    fn show_interfaces_states_ra_and_tunnel_underlay() {
+        let mut shell = RouterShell::new(true);
+        let mut ctrl = MockControl::new();
+        let mac = MacAddr::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x10]);
+        ctrl.interfaces.push(InterfaceInfo {
+            port: PortId(0),
+            is_tunnel: false,
+            state: InterfaceState::Unconfigured,
+            mac,
+            ipv4: None,
+            ipv6: None,
+            ipv6_ra: false,
+            underlay_ipv6: None,
+        });
+        ctrl.interfaces.push(InterfaceInfo {
+            port: PortId(1),
+            is_tunnel: false,
+            state: InterfaceState::Enabled,
+            mac,
+            ipv4: Some(Ipv4Cidr::new(Ipv4Addr::new(10, 0, 0, 1), 24)),
+            ipv6: Some(Ipv6Cidr::new(
+                Ipv6Addr::from_segments([0x2001, 0x0db8, 0, 1, 0, 0, 0, 1]),
+                64,
+            )),
+            ipv6_ra: true,
+            underlay_ipv6: None,
+        });
+        ctrl.interfaces.push(InterfaceInfo {
+            port: PortId(2),
+            is_tunnel: false,
+            state: InterfaceState::Disabled,
+            mac,
+            ipv4: None,
+            ipv6: None,
+            ipv6_ra: false,
+            underlay_ipv6: None,
+        });
+        ctrl.interfaces.push(InterfaceInfo {
+            port: PortId(3),
+            is_tunnel: true,
+            state: InterfaceState::Enabled,
+            mac,
+            ipv4: None,
+            ipv6: Some(Ipv6Cidr::new(
+                Ipv6Addr::from_segments([0xfd00, 0, 0, 0, 0, 0, 0, 1]),
+                64,
+            )),
+            ipv6_ra: false,
+            underlay_ipv6: Some(Ipv6Addr::from_segments([0x2001, 0x0db8, 0, 0, 0, 0, 0, 9])),
+        });
+        let mut out = ShellOutput::new();
+        shell.execute_line("show interfaces", &mut ctrl, &mut out);
+        let text = out.as_str();
+        assert!(text.contains("Port 0 (lan) [unconfigured]: mac 02:00:00:00:00:10 ipv4 - ipv6 -\n"));
+        assert!(text.contains(
+            "Port 1 (lan) [enabled]: mac 02:00:00:00:00:10 ipv4 10.0.0.1/24 ipv6 2001:db8:0:1::1/64 (ra)\n"
+        ));
+        assert!(text.contains("Port 2 (lan) [disabled]: mac 02:00:00:00:00:10 ipv4 - ipv6 -\n"));
+        assert!(text.contains(
+            "Port 3 (tunnel) [enabled]: mac 02:00:00:00:00:10 ipv4 - ipv6 fd00::1/64 underlay 2001:db8::9\n"
+        ));
     }
 }

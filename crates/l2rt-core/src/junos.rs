@@ -8,7 +8,7 @@ use core::fmt::{self, Write};
 use crate::routing::{
     Ipv4Addr, Ipv4Cidr, Ipv6Cidr, parse_ipv4, parse_ipv4_cidr, parse_ipv6, parse_ipv6_cidr,
 };
-use crate::shell::{RouterControl, RouterShell, ShellAction, ShellOutput};
+use crate::shell::{InterfaceState, RouterControl, RouterShell, ShellAction, ShellOutput};
 use crate::types::{Ipv6Addr, PortId};
 
 /// Maximum number of configured interfaces.
@@ -56,6 +56,8 @@ pub struct InterfaceConfig {
     pub name_len: usize,
     pub ipv4: Option<Ipv4Cidr>,
     pub ipv6: Option<Ipv6Cidr>,
+    pub ipv6_ra: bool,
+    pub disabled: bool,
     pub valid: bool,
 }
 
@@ -65,6 +67,8 @@ impl InterfaceConfig {
         name_len: 0,
         ipv4: None,
         ipv6: None,
+        ipv6_ra: false,
+        disabled: false,
         valid: false,
     };
 
@@ -74,6 +78,18 @@ impl InterfaceConfig {
 
     pub fn set_name(&mut self, name: &str) -> bool {
         copy_name(&mut self.name, &mut self.name_len, name)
+    }
+
+    pub fn state(&self) -> InterfaceState {
+        if !self.valid {
+            InterfaceState::Unconfigured
+        } else if self.disabled {
+            InterfaceState::Disabled
+        } else if self.ipv4.is_some() || self.ipv6.is_some() || self.ipv6_ra {
+            InterfaceState::Enabled
+        } else {
+            InterfaceState::Unconfigured
+        }
     }
 }
 
@@ -110,8 +126,10 @@ pub struct TunnelStanza {
     pub remote_v4: Option<Ipv4Addr>,
     pub local_v6: Option<Ipv6Addr>,
     pub remote_v6: Option<Ipv6Addr>,
+    pub logical_ipv6: Option<Ipv6Cidr>,
     pub dst_port: u16,
     pub mtu: usize,
+    pub disabled: bool,
     pub valid: bool,
 }
 
@@ -125,8 +143,10 @@ impl TunnelStanza {
         remote_v4: None,
         local_v6: None,
         remote_v6: None,
+        logical_ipv6: None,
         dst_port: 0,
         mtu: 0,
+        disabled: false,
         valid: false,
     };
 
@@ -136,6 +156,20 @@ impl TunnelStanza {
 
     pub fn set_name(&mut self, name: &str) -> bool {
         copy_name(&mut self.name, &mut self.name_len, name)
+    }
+
+    pub fn state(&self) -> InterfaceState {
+        if !self.valid {
+            InterfaceState::Unconfigured
+        } else if self.disabled {
+            InterfaceState::Disabled
+        } else if (self.local_v6.is_some() && self.remote_v6.is_some())
+            || (self.local_v4.is_some() && self.remote_v4.is_some())
+        {
+            InterfaceState::Enabled
+        } else {
+            InterfaceState::Unconfigured
+        }
     }
 
     fn local_display(&self) -> EndpointDisplay {
@@ -286,7 +320,11 @@ impl JunosConfig {
                 Some(cidr) if cidr.prefix_len > 128 => return Err("invalid IPv6 prefix"),
                 _ => {}
             }
-            if iface.ipv4.is_none() && iface.ipv6.is_none() {
+            if iface.ipv4.is_none()
+                && iface.ipv6.is_none()
+                && !iface.ipv6_ra
+                && !iface.disabled
+            {
                 return Err("interface has no address");
             }
         }
@@ -308,6 +346,10 @@ impl JunosConfig {
             }
             if tunnel.mtu == 0 {
                 return Err("invalid tunnel mtu");
+            }
+            match tunnel.logical_ipv6 {
+                Some(cidr) if cidr.prefix_len > 128 => return Err("invalid IPv6 prefix"),
+                _ => {}
             }
             match tunnel.kind {
                 TunnelKind::EtherIpV6 => {
@@ -353,15 +395,23 @@ impl JunosConfig {
             writeln!(out, "interfaces {{")?;
             for iface in self.interfaces.iter().filter(|iface| iface.valid) {
                 writeln!(out, "    {} {{", iface.name())?;
+                if iface.disabled {
+                    writeln!(out, "        disable;")?;
+                }
                 writeln!(out, "        unit 0 {{")?;
                 if let Some(cidr) = iface.ipv4 {
                     writeln!(out, "            family inet {{")?;
                     writeln!(out, "                address {};", cidr)?;
                     writeln!(out, "            }}")?;
                 }
-                if let Some(cidr) = iface.ipv6 {
+                if iface.ipv6.is_some() || iface.ipv6_ra {
                     writeln!(out, "            family inet6 {{")?;
-                    writeln!(out, "                address {};", cidr)?;
+                    if let Some(cidr) = iface.ipv6 {
+                        writeln!(out, "                address {};", cidr)?;
+                    }
+                    if iface.ipv6_ra {
+                        writeln!(out, "                autoconf;")?;
+                    }
                     writeln!(out, "            }}")?;
                 }
                 writeln!(out, "        }}")?;
@@ -369,6 +419,9 @@ impl JunosConfig {
             }
             for tunnel in self.tunnels.iter().filter(|tunnel| tunnel.valid) {
                 writeln!(out, "    {} {{", tunnel.name())?;
+                if tunnel.disabled {
+                    writeln!(out, "        disable;")?;
+                }
                 writeln!(out, "        unit 0 {{")?;
                 writeln!(out, "            tunnel {{")?;
                 writeln!(out, "                type {};", tunnel.kind.as_str())?;
@@ -382,6 +435,11 @@ impl JunosConfig {
                 }
                 writeln!(out, "                mtu {};", tunnel.mtu)?;
                 writeln!(out, "            }}")?;
+                if let Some(cidr) = tunnel.logical_ipv6 {
+                    writeln!(out, "            family inet6 {{")?;
+                    writeln!(out, "                address {};", cidr)?;
+                    writeln!(out, "            }}")?;
+                }
                 writeln!(out, "        }}")?;
                 writeln!(out, "    }}")?;
             }
@@ -434,6 +492,9 @@ impl JunosConfig {
     pub fn write_set(&self, out: &mut dyn Write) -> fmt::Result {
         writeln!(out, "set system host-name {}", self.host_name_str())?;
         for iface in self.interfaces.iter().filter(|iface| iface.valid) {
+            if iface.disabled {
+                writeln!(out, "set interfaces {} disable", iface.name())?;
+            }
             if let Some(cidr) = iface.ipv4 {
                 writeln!(
                     out,
@@ -450,9 +511,27 @@ impl JunosConfig {
                     cidr
                 )?;
             }
+            if iface.ipv6_ra {
+                writeln!(
+                    out,
+                    "set interfaces {} unit 0 family inet6 autoconf",
+                    iface.name()
+                )?;
+            }
         }
         for tunnel in self.tunnels.iter().filter(|tunnel| tunnel.valid) {
             write_tunnel_set_line(out, "", tunnel)?;
+            if tunnel.disabled {
+                writeln!(out, "set interfaces {} disable", tunnel.name())?;
+            }
+            if let Some(cidr) = tunnel.logical_ipv6 {
+                writeln!(
+                    out,
+                    "set interfaces {} unit 0 family inet6 address {}",
+                    tunnel.name(),
+                    cidr
+                )?;
+            }
         }
         for (cidr, next_hop, _port, metric) in
             self.static_routes_v4.iter().take(self.static_routes_v4_len)
@@ -529,6 +608,16 @@ impl JunosConfig {
                     )?;
                 }
             }
+            if old.ipv6_ra && !new.map(|iface| iface.ipv6_ra).unwrap_or(false) {
+                writeln!(
+                    out,
+                    "- set interfaces {} unit 0 family inet6 autoconf",
+                    old.name()
+                )?;
+            }
+            if old.disabled && !new.map(|iface| iface.disabled).unwrap_or(false) {
+                writeln!(out, "- set interfaces {} disable", old.name())?;
+            }
         }
         // Interfaces: additions/changes in candidate.
         for new in candidate.interfaces.iter().filter(|iface| iface.valid) {
@@ -553,6 +642,16 @@ impl JunosConfig {
                     )?;
                 }
             }
+            if new.ipv6_ra && !old.map(|iface| iface.ipv6_ra).unwrap_or(false) {
+                writeln!(
+                    out,
+                    "+ set interfaces {} unit 0 family inet6 autoconf",
+                    new.name()
+                )?;
+            }
+            if new.disabled && !old.map(|iface| iface.disabled).unwrap_or(false) {
+                writeln!(out, "+ set interfaces {} disable", new.name())?;
+            }
         }
 
         // Tunnels.
@@ -563,6 +662,17 @@ impl JunosConfig {
                 .unwrap_or(false);
             if !same {
                 write_tunnel_set_line(out, "- ", old)?;
+                if old.disabled {
+                    writeln!(out, "- set interfaces {} disable", old.name())?;
+                }
+                if let Some(cidr) = old.logical_ipv6 {
+                    writeln!(
+                        out,
+                        "- set interfaces {} unit 0 family inet6 address {}",
+                        old.name(),
+                        cidr
+                    )?;
+                }
             }
         }
         for new in candidate.tunnels.iter().filter(|tunnel| tunnel.valid) {
@@ -572,6 +682,17 @@ impl JunosConfig {
                 .unwrap_or(false);
             if !same {
                 write_tunnel_set_line(out, "+ ", new)?;
+                if new.disabled {
+                    writeln!(out, "+ set interfaces {} disable", new.name())?;
+                }
+                if let Some(cidr) = new.logical_ipv6 {
+                    writeln!(
+                        out,
+                        "+ set interfaces {} unit 0 family inet6 address {}",
+                        new.name(),
+                        cidr
+                    )?;
+                }
             }
         }
 
@@ -652,8 +773,10 @@ fn tunnel_equal(a: &TunnelStanza, b: &TunnelStanza) -> bool {
         && a.remote_v4 == b.remote_v4
         && a.local_v6 == b.local_v6
         && a.remote_v6 == b.remote_v6
+        && a.logical_ipv6 == b.logical_ipv6
         && a.dst_port == b.dst_port
         && a.mtu == b.mtu
+        && a.disabled == b.disabled
 }
 
 fn write_tunnel_set_line(out: &mut dyn Write, prefix: &str, tunnel: &TunnelStanza) -> fmt::Result {
@@ -1485,6 +1608,32 @@ fn apply_set(cfg: &mut JunosConfig, tokens: &[&str]) -> Result<(), &'static str>
             return apply_set_tunnel(cfg, name, tokens);
         }
 
+        if tokens.len() == 3 && tokens[2].eq_ignore_ascii_case("disable") {
+            if let Some(index) = cfg
+                .tunnels
+                .iter()
+                .position(|tunnel| tunnel.valid && tunnel.name() == name)
+            {
+                cfg.tunnels[index].disabled = true;
+            } else {
+                ensure_interface(cfg, name)?.disabled = true;
+            }
+            return Ok(());
+        }
+
+        if tokens.len() == 7
+            && tokens[2].eq_ignore_ascii_case("unit")
+            && tokens[3] == "0"
+            && tokens[4].eq_ignore_ascii_case("family")
+            && tokens[5].eq_ignore_ascii_case("inet6")
+            && (tokens[6].eq_ignore_ascii_case("autoconf")
+                || tokens[6].eq_ignore_ascii_case("ra"))
+        {
+            let iface = ensure_interface(cfg, name)?;
+            iface.ipv6_ra = true;
+            return Ok(());
+        }
+
         if tokens.len() == 8
             && tokens[2].eq_ignore_ascii_case("unit")
             && tokens[3] == "0"
@@ -1502,6 +1651,14 @@ fn apply_set(cfg: &mut JunosConfig, tokens: &[&str]) -> Result<(), &'static str>
                 && tokens[6].eq_ignore_ascii_case("address")
             {
                 let cidr = parse_ipv6_cidr(tokens[7]).ok_or("invalid IPv6 CIDR")?;
+                if let Some(index) = cfg
+                    .tunnels
+                    .iter()
+                    .position(|tunnel| tunnel.valid && tunnel.name() == name)
+                {
+                    cfg.tunnels[index].logical_ipv6 = Some(cidr);
+                    return Ok(());
+                }
                 let iface = ensure_interface(cfg, name)?;
                 iface.ipv6 = Some(cidr);
                 return Ok(());
@@ -1581,6 +1738,14 @@ fn apply_set_tunnel(
     stanza.valid = true;
     if !stanza.set_name(name) {
         return Err("invalid tunnel name");
+    }
+    if let Some(index) = cfg
+        .tunnels
+        .iter()
+        .position(|tunnel| tunnel.valid && tunnel.name() == name)
+    {
+        stanza.logical_ipv6 = cfg.tunnels[index].logical_ipv6;
+        stanza.disabled = cfg.tunnels[index].disabled;
     }
     let mut local_set = false;
     let mut remote_set = false;
@@ -1751,6 +1916,71 @@ fn apply_delete(cfg: &mut JunosConfig, tokens: &[&str]) -> Result<(), &'static s
             return Err("missing interface name");
         }
         let name = tokens[1];
+
+        if tokens.len() == 3 && tokens[2].eq_ignore_ascii_case("disable") {
+            if let Some(index) = cfg
+                .tunnels
+                .iter()
+                .position(|tunnel| tunnel.valid && tunnel.name() == name)
+            {
+                cfg.tunnels[index].disabled = false;
+                return Ok(());
+            }
+            if let Some(index) = find_interface_index(cfg, name) {
+                cfg.interfaces[index].disabled = false;
+                let iface = &cfg.interfaces[index];
+                if iface.ipv4.is_none()
+                    && iface.ipv6.is_none()
+                    && !iface.ipv6_ra
+                    && !iface.disabled
+                {
+                    cfg.interfaces[index] = InterfaceConfig::EMPTY;
+                }
+                return Ok(());
+            }
+            return Err("interface not found");
+        }
+
+        if tokens.len() == 7
+            && tokens[2].eq_ignore_ascii_case("unit")
+            && tokens[3] == "0"
+            && tokens[4].eq_ignore_ascii_case("family")
+            && tokens[5].eq_ignore_ascii_case("inet6")
+            && (tokens[6].eq_ignore_ascii_case("autoconf")
+                || tokens[6].eq_ignore_ascii_case("ra"))
+        {
+            let Some(index) = find_interface_index(cfg, name) else {
+                return Err("interface not found");
+            };
+            cfg.interfaces[index].ipv6_ra = false;
+            let iface = &mut cfg.interfaces[index];
+            if iface.ipv4.is_none()
+                && iface.ipv6.is_none()
+                && !iface.ipv6_ra
+                && !iface.disabled
+            {
+                iface.valid = false;
+            }
+            return Ok(());
+        }
+
+        if tokens.len() == 7
+            && tokens[2].eq_ignore_ascii_case("unit")
+            && tokens[3] == "0"
+            && tokens[4].eq_ignore_ascii_case("family")
+            && tokens[5].eq_ignore_ascii_case("inet6")
+            && tokens[6].eq_ignore_ascii_case("address")
+        {
+            if let Some(index) = cfg
+                .tunnels
+                .iter()
+                .position(|tunnel| tunnel.valid && tunnel.name() == name)
+            {
+                cfg.tunnels[index].logical_ipv6 = None;
+                return Ok(());
+            }
+        }
+
         let is_tunnel = tokens
             .iter()
             .skip(2)
@@ -1803,7 +2033,11 @@ fn apply_delete(cfg: &mut JunosConfig, tokens: &[&str]) -> Result<(), &'static s
                 if clear_v6 {
                     cfg.interfaces[index].ipv6 = None;
                 }
-                if cfg.interfaces[index].ipv4.is_none() && cfg.interfaces[index].ipv6.is_none() {
+                if cfg.interfaces[index].ipv4.is_none()
+                    && cfg.interfaces[index].ipv6.is_none()
+                    && !cfg.interfaces[index].ipv6_ra
+                    && !cfg.interfaces[index].disabled
+                {
                     cfg.interfaces[index] = InterfaceConfig::EMPTY;
                 }
             }
@@ -2031,12 +2265,15 @@ mod tests {
             mock.interfaces.push(InterfaceInfo {
                 port: PortId(0),
                 is_tunnel: false,
+                state: InterfaceState::Enabled,
                 mac,
                 ipv4: Some(Ipv4Cidr::new(Ipv4Addr::new(192, 168, 1, 1), 24)),
                 ipv6: Some(Ipv6Cidr::new(
                     Ipv6Addr::from_segments([0x2001, 0x0db8, 0, 0, 0, 0, 0, 1]),
                     64,
                 )),
+                ipv6_ra: false,
+                underlay_ipv6: None,
             });
             mock.fdb.push(FdbEntry {
                 mac,
@@ -2770,5 +3007,172 @@ mod tests {
         out.clear();
         let action = quiet.feed_bytes(b"request system power-off\r", &mut ctrl, &mut out);
         assert_eq!(action, ShellAction::Shutdown);
+    }
+
+    #[test]
+    fn interface_autoconf_disable_and_states() {
+        let mut cfg = JunosConfig::new();
+        assert_eq!(InterfaceConfig::EMPTY.state(), InterfaceState::Unconfigured);
+
+        apply_set(
+            &mut cfg,
+            &["interfaces", "eth0", "unit", "0", "family", "inet6", "autoconf"],
+        )
+        .unwrap();
+        let iface = cfg.find_interface("eth0").unwrap();
+        assert!(iface.ipv6_ra);
+        assert_eq!(iface.state(), InterfaceState::Enabled);
+
+        apply_delete(
+            &mut cfg,
+            &["interfaces", "eth0", "unit", "0", "family", "inet6", "autoconf"],
+        )
+        .unwrap();
+        assert!(cfg.find_interface("eth0").is_none());
+
+        // `ra` is accepted as an alias for `autoconf`.
+        apply_set(
+            &mut cfg,
+            &["interfaces", "eth0", "unit", "0", "family", "inet6", "ra"],
+        )
+        .unwrap();
+        assert!(cfg.find_interface("eth0").unwrap().ipv6_ra);
+        apply_delete(
+            &mut cfg,
+            &["interfaces", "eth0", "unit", "0", "family", "inet6", "ra"],
+        )
+        .unwrap();
+        assert!(cfg.find_interface("eth0").is_none());
+
+        apply_set(&mut cfg, &["interfaces", "eth0", "unit", "0", "family", "inet", "address", "10.0.0.1/24"]).unwrap();
+        assert_eq!(
+            cfg.find_interface("eth0").unwrap().state(),
+            InterfaceState::Enabled
+        );
+        apply_set(&mut cfg, &["interfaces", "eth0", "disable"]).unwrap();
+        assert!(cfg.find_interface("eth0").unwrap().disabled);
+        assert_eq!(
+            cfg.find_interface("eth0").unwrap().state(),
+            InterfaceState::Disabled
+        );
+        apply_delete(&mut cfg, &["interfaces", "eth0", "disable"]).unwrap();
+        assert!(!cfg.find_interface("eth0").unwrap().disabled);
+        assert_eq!(
+            cfg.find_interface("eth0").unwrap().state(),
+            InterfaceState::Enabled
+        );
+    }
+
+    #[test]
+    fn tunnel_underlay_and_logical_ipv6_with_disable() {
+        let mut cfg = JunosConfig::new();
+        apply_set(
+            &mut cfg,
+            &[
+                "interfaces",
+                "et-0/0/0",
+                "tunnel",
+                "type",
+                "etherip-v6",
+                "local",
+                "2001:db8::1",
+                "remote",
+                "2001:db8::2",
+                "mtu",
+                "1400",
+            ],
+        )
+        .unwrap();
+        apply_set(
+            &mut cfg,
+            &[
+                "interfaces",
+                "et-0/0/0",
+                "unit",
+                "0",
+                "family",
+                "inet6",
+                "address",
+                "fd00::1/64",
+            ],
+        )
+        .unwrap();
+        apply_set(&mut cfg, &["interfaces", "et-0/0/0", "disable"]).unwrap();
+
+        let tunnel = cfg.find_tunnel("et-0/0/0").unwrap();
+        assert_eq!(
+            tunnel.local_v6,
+            Some(Ipv6Addr::from_segments([0x2001, 0x0db8, 0, 0, 0, 0, 0, 1]))
+        );
+        assert_eq!(
+            tunnel.logical_ipv6,
+            Some(Ipv6Cidr::new(
+                Ipv6Addr::from_segments([0xfd00, 0, 0, 0, 0, 0, 0, 1]),
+                64
+            ))
+        );
+        assert!(tunnel.disabled);
+        assert_eq!(tunnel.state(), InterfaceState::Disabled);
+        assert!(cfg.find_interface("et-0/0/0").is_none());
+
+        let mut hierarchical = String::new();
+        cfg.write_hierarchical(&mut hierarchical).unwrap();
+        assert!(hierarchical.contains("        disable;"));
+        assert!(hierarchical.contains("address fd00::1/64;"));
+        assert!(hierarchical.contains("local 2001:db8::1;"));
+
+        let mut set_text = String::new();
+        cfg.write_set(&mut set_text).unwrap();
+        let tunnel_line = set_text.find("set interfaces et-0/0/0 tunnel type etherip-v6").unwrap();
+        let logical_line = set_text
+            .find("set interfaces et-0/0/0 unit 0 family inet6 address fd00::1/64")
+            .unwrap();
+        assert!(tunnel_line < logical_line);
+        assert!(set_text.contains("set interfaces et-0/0/0 disable"));
+
+        // Updating tunnel parameters preserves logical IPv6 and disabled.
+        apply_set(
+            &mut cfg,
+            &[
+                "interfaces",
+                "et-0/0/0",
+                "tunnel",
+                "type",
+                "etherip-v6",
+                "local",
+                "2001:db8::3",
+                "remote",
+                "2001:db8::4",
+                "mtu",
+                "1500",
+            ],
+        )
+        .unwrap();
+        let tunnel = cfg.find_tunnel("et-0/0/0").unwrap();
+        assert!(tunnel.disabled);
+        assert!(tunnel.logical_ipv6.is_some());
+        assert_eq!(
+            tunnel.local_v6,
+            Some(Ipv6Addr::from_segments([0x2001, 0x0db8, 0, 0, 0, 0, 0, 3]))
+        );
+
+        apply_delete(
+            &mut cfg,
+            &[
+                "interfaces",
+                "et-0/0/0",
+                "unit",
+                "0",
+                "family",
+                "inet6",
+                "address",
+            ],
+        )
+        .unwrap();
+        assert!(cfg.find_tunnel("et-0/0/0").unwrap().logical_ipv6.is_none());
+        apply_delete(&mut cfg, &["interfaces", "et-0/0/0", "disable"]).unwrap();
+        let tunnel = cfg.find_tunnel("et-0/0/0").unwrap();
+        assert!(!tunnel.disabled);
+        assert_eq!(tunnel.state(), InterfaceState::Enabled);
     }
 }

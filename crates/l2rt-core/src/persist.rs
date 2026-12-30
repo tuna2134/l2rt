@@ -552,4 +552,44 @@ mod tests {
         let loaded = load_config(&storage).expect("load");
         assert_eq!(loaded, config);
     }
+
+    #[test]
+    fn autoconf_disable_and_tunnel_logical_roundtrip() {
+        let mut config = JunosConfig::new();
+        assert!(config.set_host_name("edge-ra"));
+        let mut iface = InterfaceConfig::EMPTY;
+        assert!(iface.set_name("eth0"));
+        iface.ipv6_ra = true;
+        iface.disabled = true;
+        iface.valid = true;
+        config.interfaces[0] = iface;
+
+        let mut tunnel = TunnelStanza::EMPTY;
+        assert!(tunnel.set_name("et-0/0/0"));
+        tunnel.kind = TunnelKind::EtherIpV6;
+        tunnel.local_v6 = Some(Ipv6Addr::from_segments([0x2001, 0x0db8, 0, 0, 0, 0, 0, 1]));
+        tunnel.remote_v6 = Some(Ipv6Addr::from_segments([0x2001, 0x0db8, 0, 0, 0, 0, 0, 2]));
+        tunnel.logical_ipv6 = Some(Ipv6Cidr::new(
+            Ipv6Addr::from_segments([0xfd00, 0, 0, 0, 0, 0, 0, 1]),
+            64,
+        ));
+        tunnel.mtu = 1400;
+        tunnel.disabled = true;
+        tunnel.valid = true;
+        config.tunnels[0] = tunnel;
+
+        let mut buf = [0u8; MAX_PERSISTED_BYTES];
+        let len = encode_config(&config, &mut buf).expect("encode");
+        let decoded = decode_config(&buf[..len]).expect("decode");
+        assert_eq!(decoded, config);
+        let iface = decoded.find_interface("eth0").unwrap();
+        assert!(iface.ipv6_ra);
+        assert!(iface.disabled);
+        let tunnel = decoded.find_tunnel("et-0/0/0").unwrap();
+        assert!(tunnel.disabled);
+        assert_eq!(tunnel.logical_ipv6, Some(Ipv6Cidr::new(
+            Ipv6Addr::from_segments([0xfd00, 0, 0, 0, 0, 0, 0, 1]),
+            64,
+        )));
+    }
 }

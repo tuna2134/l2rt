@@ -24,7 +24,8 @@ use l2rt_core::routing::{
     ArpEntry, Ipv4Addr, Ipv4Cidr, Ipv6Cidr, NdpEntry, RouteV4, RouteV6,
 };
 use l2rt_core::shell::{
-    InterfaceInfo, RouterControl, RouterShell, ShellAction, ShellOutput, SystemStatus,
+    InterfaceInfo, InterfaceState, RouterControl, RouterShell, ShellAction, ShellOutput,
+    SystemStatus,
 };
 use l2rt_core::ssh::{SshServerConfig, SshServerSession};
 use l2rt_core::tunnel::{L2TunnelCodec, TunnelConfig, TunnelRegistry};
@@ -64,8 +65,44 @@ const ROUTER_CONFIG: RouterConfig = RouterConfig {
 
 const BENCH_BATCH: usize = 4;
 
+/// Derive a locally-administered unicast MAC guaranteed to differ from `lan_mac`.
+fn derive_independent_tunnel_mac(lan_mac: MacAddr) -> MacAddr {
+    let mut bytes = lan_mac.0;
+    // Set locally-administered bit (0x02), clear multicast bit (0x01).
+    bytes[0] = (bytes[0] | 0x02) & !0x01;
+    bytes[5] ^= 0x01;
+    if bytes == lan_mac.0 {
+        bytes[4] ^= 0x01;
+    }
+    MacAddr::new(bytes)
+}
+
+/// Read LAN MAC from VirtIO-Net NIC 0 (falling back to TEST_LOCAL_MAC only if no NIC is present).
+fn detect_lan_mac() -> MacAddr {
+    virtio_net::nic_info(0)
+        .map(|nic| nic.mac)
+        .unwrap_or(LOCAL_MAC)
+}
+
+/// Read Tunnel MAC from VirtIO-Net NIC 1 if present and distinct from `lan_mac`;
+/// otherwise derive a locally-administered MAC independent from `lan_mac`.
+fn detect_tunnel_mac(lan_mac: MacAddr) -> MacAddr {
+    if let Some(nic1) = virtio_net::nic_info(1) {
+        if nic1.mac != lan_mac && !nic1.mac.is_zero() {
+            return nic1.mac;
+        }
+    }
+    derive_independent_tunnel_mac(lan_mac)
+}
+
+/// Self-test fixture for the legacy EtherIP tunnel configuration.
 fn tunnel_config() -> EtherIpTunnelConfig {
-    EtherIpTunnelConfig::new(LOCAL_IPV6, PEER_IPV6, LOCAL_MAC, PEER_MAC)
+    EtherIpTunnelConfig::new(
+        LOCAL_IPV6,
+        PEER_IPV6,
+        derive_independent_tunnel_mac(LOCAL_MAC),
+        PEER_MAC,
+    )
 }
 
 fn router_tick() -> u64 {
@@ -119,7 +156,7 @@ impl KernelShell {
     fn execute_line(
         &mut self,
         line: &str,
-        ctrl: &mut dyn RouterControl,
+        ctrl: &mut KernelRouterControl,
         out: &mut ShellOutput,
     ) -> ShellAction {
         let trimmed = line.trim();
@@ -139,37 +176,38 @@ impl KernelShell {
                 .unwrap_or(false);
         let before_len = out.len();
         let action = self.junos.execute_line(line, ctrl, out);
-        #[cfg(feature = "interactive")]
-        if is_commit && storage::is_available() {
+        if is_commit {
             let appended = &out.as_bytes()[before_len.min(out.len())..];
             if contains_bytes(appended, b"commit complete") {
-                let mut disk = storage::VirtioBlkConfigStorage::new();
-                match persist::save_config(&mut disk, &self.junos.active) {
-                    Ok(len) => {
-                        let _ = writeln!(
-                            out,
-                            "[persist] configuration saved to disk ({} bytes)",
-                            len
-                        );
-                    }
-                    Err(_) => {
-                        let _ = writeln!(
-                            out,
-                            "[persist] failed to save configuration to disk"
-                        );
+                ctrl.apply_junos_config(&self.junos.active);
+                #[cfg(feature = "interactive")]
+                if storage::is_available() {
+                    let mut disk = storage::VirtioBlkConfigStorage::new();
+                    match persist::save_config(&mut disk, &self.junos.active) {
+                        Ok(len) => {
+                            let _ = writeln!(
+                                out,
+                                "[persist] configuration saved to disk ({} bytes)",
+                                len
+                            );
+                        }
+                        Err(_) => {
+                            let _ = writeln!(
+                                out,
+                                "[persist] failed to save configuration to disk"
+                            );
+                        }
                     }
                 }
             }
         }
-        #[cfg(not(feature = "interactive"))]
-        let _ = (is_commit, before_len);
         action
     }
 
     fn feed_bytes(
         &mut self,
         input: &[u8],
-        ctrl: &mut dyn RouterControl,
+        ctrl: &mut KernelRouterControl,
         out: &mut ShellOutput,
     ) -> ShellAction {
         for &byte in input {
@@ -314,6 +352,7 @@ impl SshSlot {
 
 static MGMT_TEST_A: MgmtSlot = MgmtSlot::new();
 static MGMT_TEST_B: MgmtSlot = MgmtSlot::new();
+static MGMT_TEST_C: MgmtSlot = MgmtSlot::new();
 static SSH_TEST_SLOT: SshSlot = SshSlot::new();
 static SHARED_TEST: SharedRouterState = SharedRouterState::new(ROUTER_CONFIG);
 
@@ -367,7 +406,12 @@ pub struct KernelRouterControl {
     slot: &'static MgmtSlot,
     peer: Option<&'static MgmtSlot>,
     shared: &'static SharedRouterState,
-    tunnel: EtherIpTunnelConfig,
+    lan_mac: MacAddr,
+    lan_disabled: bool,
+    tunnel_mac: MacAddr,
+    tunnel: Option<EtherIpTunnelConfig>,
+    tunnel_logical_ipv6: Option<Ipv6Cidr>,
+    tunnel_disabled: bool,
     ssh_connected: bool,
     ssh_authenticated: bool,
     clock_ms: i64,
@@ -376,6 +420,33 @@ pub struct KernelRouterControl {
 }
 
 impl KernelRouterControl {
+    /// Production constructor: discovers real VirtIO-Net MACs and leaves all
+    /// interfaces unconfigured until a Junos configuration is applied.
+    fn new_live(
+        slot: &'static MgmtSlot,
+        peer: Option<&'static MgmtSlot>,
+        shared: &'static SharedRouterState,
+    ) -> Self {
+        let lan_mac = detect_lan_mac();
+        let tunnel_mac = detect_tunnel_mac(lan_mac);
+        Self {
+            slot,
+            peer,
+            shared,
+            lan_mac,
+            lan_disabled: false,
+            tunnel_mac,
+            tunnel: None,
+            tunnel_logical_ipv6: None,
+            tunnel_disabled: false,
+            ssh_connected: false,
+            ssh_authenticated: false,
+            clock_ms: now_ms(),
+            stats: [WorkerStats::default(); MAX_CPUS],
+            stats_count: 0,
+        }
+    }
+
     fn new(
         slot: &'static MgmtSlot,
         peer: Option<&'static MgmtSlot>,
@@ -386,12 +457,94 @@ impl KernelRouterControl {
             slot,
             peer,
             shared,
-            tunnel,
+            lan_mac: detect_lan_mac(),
+            lan_disabled: false,
+            tunnel_mac: tunnel.local_mac,
+            tunnel: Some(tunnel),
+            tunnel_logical_ipv6: None,
+            tunnel_disabled: false,
             ssh_connected: false,
             ssh_authenticated: false,
             clock_ms: now_ms(),
             stats: [WorkerStats::default(); MAX_CPUS],
             stats_count: 0,
+        }
+    }
+
+    /// Apply a Junos configuration to the live kernel control-plane state:
+    /// static routes, LAN interface addressing/RA autoconfiguration, and the
+    /// tunnel underlay/logical endpoints.
+    fn apply_junos_config(&mut self, config: &JunosConfig) {
+        for route in config
+            .static_routes_v4
+            .iter()
+            .take(config.static_routes_v4_len)
+        {
+            let _ = self.add_route_v4(route.0, Some(route.1), route.2, route.3);
+        }
+        for route in config
+            .static_routes_v6
+            .iter()
+            .take(config.static_routes_v6_len)
+        {
+            let _ = self.add_route_v6(route.0, Some(route.1), route.2, route.3);
+        }
+
+        let selected_iface = config
+            .interfaces
+            .iter()
+            .find(|iface| {
+                iface.valid
+                    && (iface.name().eq_ignore_ascii_case("eth0")
+                        || iface.name().eq_ignore_ascii_case("lan0")
+                        || iface.name().eq_ignore_ascii_case("ge-0/0/0"))
+            })
+            .or_else(|| config.interfaces.iter().find(|iface| iface.valid))
+            .copied();
+        if let Some(iface) = selected_iface {
+            self.lan_disabled = iface.disabled;
+            self.slot.with(|stack| {
+                stack.set_ipv4(iface.ipv4);
+                stack.set_ipv6(iface.ipv6);
+                stack.set_ipv6_ra_autoconf(iface.ipv6_ra);
+                if iface.ipv6_ra && !iface.disabled {
+                    let _ = stack.send_router_solicitation();
+                }
+            });
+        } else {
+            self.lan_disabled = false;
+            self.slot.with(|stack| {
+                stack.set_ipv4(None);
+                stack.set_ipv6(None);
+            });
+        }
+
+        let selected_tunnel = config
+            .tunnels
+            .iter()
+            .find(|tunnel| tunnel.valid)
+            .copied();
+        if let Some(tunnel) = selected_tunnel {
+            self.tunnel_disabled = tunnel.disabled;
+            self.tunnel_logical_ipv6 = tunnel.logical_ipv6;
+            if let (Some(local_v6), Some(remote_v6)) = (tunnel.local_v6, tunnel.remote_v6) {
+                let cfg = EtherIpTunnelConfig::new(
+                    local_v6,
+                    remote_v6,
+                    self.tunnel_mac,
+                    PEER_MAC,
+                );
+                self.tunnel = Some(cfg);
+                if !tunnel.disabled {
+                    let _ = self.shared.add_tunnel_port(TUNNEL_PORT, cfg);
+                }
+            } else {
+                self.tunnel = None;
+            }
+        } else {
+            self.tunnel = None;
+            self.tunnel_logical_ipv6 = None;
+            self.tunnel_disabled = false;
         }
     }
 
@@ -523,21 +676,41 @@ impl RouterControl for KernelRouterControl {
     }
 
     fn interfaces(&self, out: &mut [InterfaceInfo]) -> usize {
-        let nic_mac = virtio_net::nic_info(0)
-            .map(|nic| nic.mac)
-            .unwrap_or(LOCAL_MAC);
-        let addresses = self
+        let (ipv4, ipv6, ipv6_ra) = self
             .slot
-            .with(|stack| (stack.ipv4_addr(), stack.ipv6_addr()))
-            .unwrap_or((LOCAL_IPV4.addr, LOCAL_IPV6));
+            .with(|stack| {
+                (
+                    stack.effective_ipv4(),
+                    stack.effective_ipv6(),
+                    stack.ipv6_ra_autoconf(),
+                )
+            })
+            .unwrap_or((None, None, false));
+        let lan_state = if self.lan_disabled {
+            InterfaceState::Disabled
+        } else if ipv4.is_some() || ipv6.is_some() {
+            InterfaceState::Enabled
+        } else {
+            InterfaceState::Unconfigured
+        };
+        let tunnel_state = if self.tunnel_disabled {
+            InterfaceState::Disabled
+        } else if self.tunnel.is_some() {
+            InterfaceState::Enabled
+        } else {
+            InterfaceState::Unconfigured
+        };
         let mut count = 0usize;
         if count < out.len() {
             out[count] = InterfaceInfo {
                 port: LAN_PORT,
                 is_tunnel: false,
-                mac: nic_mac,
-                ipv4: Some(Ipv4Cidr::new(addresses.0, LOCAL_IPV4.prefix_len)),
-                ipv6: Some(Ipv6Cidr::new(addresses.1, LOCAL_IPV6_CIDR.prefix_len)),
+                state: lan_state,
+                mac: self.lan_mac,
+                ipv4,
+                ipv6,
+                ipv6_ra,
+                underlay_ipv6: None,
             };
             count += 1;
         }
@@ -545,9 +718,12 @@ impl RouterControl for KernelRouterControl {
             out[count] = InterfaceInfo {
                 port: TUNNEL_PORT,
                 is_tunnel: true,
-                mac: self.tunnel.local_mac,
+                state: tunnel_state,
+                mac: self.tunnel_mac,
                 ipv4: None,
-                ipv6: Some(Ipv6Cidr::new(self.tunnel.local_ipv6, 64)),
+                ipv6: self.tunnel_logical_ipv6,
+                ipv6_ra: false,
+                underlay_ipv6: self.tunnel.map(|t| t.local_ipv6),
             };
             count += 1;
         }
@@ -660,12 +836,16 @@ impl RouterControl for KernelRouterControl {
     }
 
     fn tunnel_config(&self) -> Option<(PortId, EtherIpTunnelConfig, usize, u16)> {
-        Some((
-            TUNNEL_PORT,
-            self.tunnel,
-            TUNNEL_MTU,
-            MAX_MSS,
-        ))
+        self.tunnel
+            .filter(|_| !self.tunnel_disabled)
+            .map(|t| {
+                (
+                    TUNNEL_PORT,
+                    t,
+                    self.shared.config.tunnel_mtu,
+                    self.shared.config.max_mss,
+                )
+            })
     }
 
     fn worker_stats(&self, out: &mut [WorkerStats]) -> usize {
@@ -1298,6 +1478,224 @@ fn run_cli_selftest() -> bool {
     help_ok && status_ok && route_add_ok && route_show_ok && bench_ok && feed_ok
 }
 
+fn checksum_add(sum: &mut u32, data: &[u8]) {
+    let mut i = 0usize;
+    while i + 1 < data.len() {
+        *sum += u16::from_be_bytes([data[i], data[i + 1]]) as u32;
+        i += 2;
+    }
+    if i < data.len() {
+        *sum += (data[i] as u32) << 8;
+    }
+}
+
+fn icmpv6_checksum(src: &[u8; 16], dst: &[u8; 16], icmp: &[u8]) -> u16 {
+    let mut sum = 0u32;
+    checksum_add(&mut sum, src);
+    checksum_add(&mut sum, dst);
+    let len = icmp.len() as u32;
+    sum += (len >> 16) & 0xffff;
+    sum += len & 0xffff;
+    sum += 58; // IPv6 next-header value for ICMPv6.
+    checksum_add(&mut sum, icmp);
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+/// Build a Router Advertisement carrying an SLLAO and an autonomous /64 PIO.
+fn build_ra_frame(
+    out: &mut [u8],
+    eth_dst: MacAddr,
+    eth_src: MacAddr,
+    src_v6: [u8; 16],
+    prefix: [u8; 16],
+) -> usize {
+    let icmp_len = 16 + 8 + 32;
+    let total = 14 + 40 + icmp_len;
+    out[..total].fill(0);
+    out[0..6].copy_from_slice(&eth_dst.0);
+    out[6..12].copy_from_slice(&eth_src.0);
+    out[12..14].copy_from_slice(&0x86DDu16.to_be_bytes());
+    let ip = &mut out[14..54];
+    ip[0] = 0x60;
+    ip[4..6].copy_from_slice(&(icmp_len as u16).to_be_bytes());
+    ip[6] = 58;
+    ip[7] = 255;
+    ip[8..24].copy_from_slice(&src_v6);
+    let dst_v6: [u8; 16] = [
+        0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00, 0x01,
+    ];
+    ip[24..40].copy_from_slice(&dst_v6);
+    let icmp = &mut out[54..54 + icmp_len];
+    icmp[0] = 134;
+    icmp[1] = 0;
+    icmp[4] = 64;
+    icmp[6..8].copy_from_slice(&1800u16.to_be_bytes());
+    // Source Link-Layer Address option.
+    icmp[16] = 1;
+    icmp[17] = 1;
+    icmp[18..24].copy_from_slice(&eth_src.0);
+    // Prefix Information option (autonomous, /64).
+    let pio = &mut icmp[24..56];
+    pio[0] = 3;
+    pio[1] = 4;
+    pio[2] = 64;
+    pio[3] = 0x40;
+    pio[4..8].copy_from_slice(&3600u32.to_be_bytes());
+    pio[16..32].copy_from_slice(&prefix);
+    let csum = icmpv6_checksum(&src_v6, &dst_v6, icmp);
+    icmp[2..4].copy_from_slice(&csum.to_be_bytes());
+    total
+}
+
+fn run_interface_policy_selftest() -> bool {
+    let lan_mac = detect_lan_mac();
+    let tunnel_mac = detect_tunnel_mac(lan_mac);
+    if let Some(nic0) = virtio_net::nic_info(0) {
+        if lan_mac != nic0.mac {
+            return false;
+        }
+    }
+    if tunnel_mac == lan_mac {
+        return false;
+    }
+    if let Some(nic1) = virtio_net::nic_info(1) {
+        if nic1.mac != lan_mac && !nic1.mac.is_zero() && tunnel_mac != nic1.mac {
+            return false;
+        }
+    }
+
+    MGMT_TEST_C.init(StackConfig::unconfigured(lan_mac));
+    if !MGMT_TEST_C.is_ready() {
+        return false;
+    }
+    let mut control = KernelRouterControl::new_live(&MGMT_TEST_C, None, &SHARED_TEST);
+    let mut infos = [InterfaceInfo::default(); 4];
+    let count = control.interfaces(&mut infos);
+    if count < 2 {
+        return false;
+    }
+    let lan = infos[0];
+    let tun = infos[1];
+    if lan.port != LAN_PORT
+        || lan.is_tunnel
+        || lan.state != InterfaceState::Unconfigured
+        || lan.mac != lan_mac
+        || lan.ipv4.is_some()
+        || lan.ipv6.is_some()
+        || !lan.ipv6_ra
+        || lan.underlay_ipv6.is_some()
+    {
+        return false;
+    }
+    if tun.port != TUNNEL_PORT
+        || !tun.is_tunnel
+        || tun.state != InterfaceState::Unconfigured
+        || tun.mac != tunnel_mac
+        || tun.ipv4.is_some()
+        || tun.ipv6.is_some()
+        || tun.ipv6_ra
+        || tun.underlay_ipv6.is_some()
+    {
+        return false;
+    }
+    if control.tunnel_config().is_some() {
+        return false;
+    }
+
+    // Feed a Router Advertisement into the unconfigured stack: SLAAC should
+    // provide an IPv6 address and transition LAN to Enabled.
+    let router_ll: [u8; 16] = [
+        0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0x02, 0, 0, 0xff, 0xfe, 0, 0, 0x02,
+    ];
+    let prefix: [u8; 16] = [
+        0x20, 0x01, 0x0d, 0xb8, 0xab, 0xcd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    let mut frame = [0u8; 128];
+    let len = build_ra_frame(&mut frame, lan_mac, PEER_MAC, router_ll, prefix);
+    let pushed = MGMT_TEST_C
+        .with(|stack| stack.push_rx_frame(&frame[..len], 100))
+        .unwrap_or(false);
+    if !pushed {
+        return false;
+    }
+    let ra_ok = MGMT_TEST_C
+        .with(|stack| stack.effective_ipv6().is_some())
+        .unwrap_or(false);
+    if !ra_ok {
+        return false;
+    }
+    let count = control.interfaces(&mut infos);
+    if count < 2
+        || infos[0].state != InterfaceState::Enabled
+        || infos[0].ipv6.is_none()
+    {
+        return false;
+    }
+
+    // Apply a JunosConfig with an EtherIP tunnel and logical IPv6 address.
+    let mut config = JunosConfig::new();
+    let _ = config.set_host_name("policy");
+    let mut iface = InterfaceConfig::EMPTY;
+    let _ = iface.set_name("ge-0/0/0");
+    iface.ipv6_ra = true;
+    iface.valid = true;
+    config.interfaces[0] = iface;
+    let mut tunnel = TunnelStanza::EMPTY;
+    let _ = tunnel.set_name("etherip0");
+    tunnel.kind = TunnelKind::EtherIpV6;
+    tunnel.local_v6 = Some(Ipv6Addr::from_segments([0x2001, 0x0db8, 0, 0, 0, 0, 0, 0x10]));
+    tunnel.remote_v6 = Some(Ipv6Addr::from_segments([0x2001, 0x0db8, 0, 0, 0, 0, 0, 0x20]));
+    tunnel.logical_ipv6 = Some(Ipv6Cidr::new(
+        Ipv6Addr::from_segments([0xfd00, 0, 0, 0, 0, 0, 0, 1]),
+        64,
+    ));
+    tunnel.mtu = 1400;
+    tunnel.valid = true;
+    config.tunnels[0] = tunnel;
+    control.apply_junos_config(&config);
+    let count = control.interfaces(&mut infos);
+    if count < 2 {
+        return false;
+    }
+    let expected_underlay =
+        Ipv6Addr::from_segments([0x2001, 0x0db8, 0, 0, 0, 0, 0, 0x10]);
+    let expected_logical = Ipv6Cidr::new(
+        Ipv6Addr::from_segments([0xfd00, 0, 0, 0, 0, 0, 0, 1]),
+        64,
+    );
+    if infos[0].state != InterfaceState::Enabled
+        || infos[1].state != InterfaceState::Enabled
+        || infos[1].underlay_ipv6 != Some(expected_underlay)
+        || infos[1].ipv6 != Some(expected_logical)
+        || control.tunnel_config().is_none()
+    {
+        return false;
+    }
+
+    // Disabling both stanzas transitions their states to Disabled.
+    iface.disabled = true;
+    config.interfaces[0] = iface;
+    tunnel.disabled = true;
+    config.tunnels[0] = tunnel;
+    control.apply_junos_config(&config);
+    let count = control.interfaces(&mut infos);
+    if count < 2
+        || infos[0].state != InterfaceState::Disabled
+        || infos[1].state != InterfaceState::Disabled
+        || control.tunnel_config().is_some()
+    {
+        return false;
+    }
+
+    serial_println!(
+        "[selftest] PASS: Interface policy (VirtIO MAC, RA SLAAC, underlay/logical split, states)"
+    );
+    true
+}
+
 fn run_tunnel_vxlan_selftest() -> bool {
     let mut inner = [0u8; 64];
     inner[0..6].copy_from_slice(&PEER_MAC.0);
@@ -1696,6 +2094,13 @@ extern "C" fn router_selftest_entry(_argument: usize) -> u64 {
         ok = false;
     }
 
+    if run_interface_policy_selftest() {
+        // PASS line emitted by the interface policy self-test itself.
+    } else {
+        serial_println!("[selftest] FAIL: Interface policy self-test failed");
+        ok = false;
+    }
+
     if run_persist_selftest() {
         // PASS line emitted by the persistence self-test itself.
     } else {
@@ -1731,20 +2136,7 @@ fn restore_persisted_config(control: &mut KernelRouterControl) -> Option<JunosCo
         Ok(config) => config,
         Err(_) => return None,
     };
-    for route in config
-        .static_routes_v4
-        .iter()
-        .take(config.static_routes_v4_len)
-    {
-        let _ = control.add_route_v4(route.0, Some(route.1), route.2, route.3);
-    }
-    for route in config
-        .static_routes_v6
-        .iter()
-        .take(config.static_routes_v6_len)
-    {
-        let _ = control.add_route_v6(route.0, Some(route.1), route.2, route.3);
-    }
+    control.apply_junos_config(&config);
     serial_println!(
         "[persist] restored config from disk: host-name={}",
         config.host_name_str()
@@ -1783,28 +2175,28 @@ mod interactive {
     }
 
     fn interactive_loop() {
-        let tunnel = tunnel_config();
-        let nic_mac = virtio_net::nic_info(0)
-            .map(|nic| nic.mac)
-            .unwrap_or(LOCAL_MAC);
-        MGMT_LIVE.init(StackConfig::new(nic_mac, LOCAL_IPV4, LOCAL_IPV6_CIDR));
-        if !configure_router(&SHARED_LIVE, tunnel) {
+        let lan_mac = detect_lan_mac();
+        MGMT_LIVE.init(StackConfig::unconfigured(lan_mac));
+        if SHARED_LIVE.add_lan_port(LAN_PORT).is_err() {
             serial_println!("[live] failed to configure router ports");
             return;
         }
 
-        let mut control = KernelRouterControl::new(
-            &MGMT_LIVE,
-            None,
-            &SHARED_LIVE,
-            tunnel,
-        );
+        let mut control = KernelRouterControl::new_live(&MGMT_LIVE, None, &SHARED_LIVE);
         let mut serial_shell = KernelShell::new(true);
         let mut ssh_shell = KernelShell::new(false);
         let restored_config = restore_persisted_config(&mut control);
         if let Some(config) = restored_config {
             serial_shell.apply_config(config);
             ssh_shell.apply_config(config);
+        }
+        let ra_active = MGMT_LIVE
+            .with(|stack| stack.ipv6_ra_autoconf())
+            .unwrap_or(false);
+        if ra_active && !control.lan_disabled {
+            MGMT_LIVE.with(|stack| {
+                let _ = stack.send_router_solicitation();
+            });
         }
         let mut serial_out = ShellOutput::new();
         let mut ssh_shell_out = ShellOutput::new();
