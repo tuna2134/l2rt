@@ -573,10 +573,25 @@ impl KernelRouterControl {
                 } else {
                     MacAddr::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x02])
                 };
+                let outer_local_mac = if !self.lan_mac.is_zero() {
+                    self.lan_mac
+                } else {
+                    t_mac
+                };
+                let outer_remote_mac = self
+                    .slot
+                    .with(|s| s.resolve_ipv6_nexthop_mac(remote_v6))
+                    .flatten()
+                    .unwrap_or(PEER_MAC);
                 self.tunnel_mac = t_mac;
                 self.tunnel_disabled = tunnel.disabled;
                 self.tunnel_logical_ipv6 = tunnel.logical_ipv6;
-                let cfg = EtherIpTunnelConfig::new(local_v6, remote_v6, t_mac, PEER_MAC);
+                let cfg = EtherIpTunnelConfig::new(
+                    local_v6,
+                    remote_v6,
+                    outer_local_mac,
+                    outer_remote_mac,
+                );
                 self.tunnel = Some(cfg);
                 if !tunnel.disabled {
                     let _ = self.shared.add_tunnel_port(self.tunnel_port_id(), cfg);
@@ -624,17 +639,62 @@ impl KernelRouterControl {
             }
         }
         if self.is_live {
-            for slot in 0..virtio_net::MAX_NICS {
-                if (bridge_nic_mask & (1u8 << slot)) == 0 {
-                    self.shared.remove_port(PortId(slot as u16));
+            let tunnel_port = self.tunnel_port_id();
+            let physical_nics = virtio_net::nic_count().min(virtio_net::MAX_NICS);
+            for slot in 0..physical_nics {
+                let port = PortId(slot as u16);
+                if port != tunnel_port && (bridge_nic_mask & (1u8 << slot)) == 0 {
+                    self.shared.remove_port(port);
                 }
             }
             if !bridge_has_tunnel && (self.tunnel.is_none() || self.tunnel_disabled) {
-                self.shared.remove_port(self.tunnel_port_id());
+                self.shared.remove_port(tunnel_port);
             }
         }
         self.bridge_active = bridge_active;
         self.bridge_nic_mask = bridge_nic_mask;
+    }
+
+    #[cfg(feature = "interactive")]
+    fn refresh_tunnel_underlay_mac(&mut self) {
+        if let Some(mut cfg) = self.tunnel {
+            if !self.tunnel_disabled {
+                let resolved = self
+                    .slot
+                    .with(|s| s.resolve_ipv6_nexthop_mac(cfg.remote_ipv6))
+                    .flatten();
+                let outer_local = if !self.lan_mac.is_zero() {
+                    self.lan_mac
+                } else {
+                    cfg.local_mac
+                };
+                if let Some(mac) = resolved {
+                    if mac != cfg.remote_mac || outer_local != cfg.local_mac {
+                        cfg.remote_mac = mac;
+                        cfg.local_mac = outer_local;
+                        self.tunnel = Some(cfg);
+                        let _ = self
+                            .shared
+                            .add_tunnel_port(self.tunnel_port_id(), cfg);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "interactive")]
+    fn learn_tunnel_underlay_mac(&mut self, mac: MacAddr) {
+        if !mac.is_zero() && !mac.is_multicast() {
+            if let Some(mut cfg) = self.tunnel {
+                if !self.tunnel_disabled && cfg.remote_mac == PEER_MAC {
+                    cfg.remote_mac = mac;
+                    self.tunnel = Some(cfg);
+                    let _ = self
+                        .shared
+                        .add_tunnel_port(self.tunnel_port_id(), cfg);
+                }
+            }
+        }
     }
 
     fn set_ssh_status(&mut self, connected: bool, authenticated: bool) {
@@ -788,7 +848,11 @@ impl RouterControl for KernelRouterControl {
                 if i == 0 {
                     let state = if self.lan_disabled {
                         InterfaceState::Disabled
-                    } else if lan_ipv4.is_some() || lan_ipv6.is_some() || self.lan_ra_configured {
+                    } else if lan_ipv4.is_some()
+                        || lan_ipv6.is_some()
+                        || self.lan_ra_configured
+                        || (self.bridge_nic_mask & 1) != 0
+                    {
                         InterfaceState::Enabled
                     } else {
                         InterfaceState::Unconfigured
@@ -807,7 +871,11 @@ impl RouterControl for KernelRouterControl {
                     let cfg = self.extra_ifaces[i];
                     let state = if cfg.disabled {
                         InterfaceState::Disabled
-                    } else if cfg.ipv4.is_some() || cfg.ipv6.is_some() || cfg.ipv6_ra {
+                    } else if cfg.ipv4.is_some()
+                        || cfg.ipv6.is_some()
+                        || cfg.ipv6_ra
+                        || (self.bridge_nic_mask & (1u8 << i)) != 0
+                    {
                         InterfaceState::Enabled
                     } else {
                         InterfaceState::Unconfigured
@@ -2397,6 +2465,47 @@ mod interactive {
         activity
     }
 
+    fn emit_bridge_tx(
+        emitted: usize,
+        bridge_tx: &[TxPacket],
+        nic_total: usize,
+        control: &KernelRouterControl,
+        nic_tx_buf: &mut [PacketBuf],
+    ) {
+        for egress_nic in 0..nic_total {
+            let mut out_n = 0usize;
+            for tx in bridge_tx.iter().take(emitted) {
+                let target = if tx.egress_port == control.tunnel_port_id() {
+                    0usize
+                } else if (tx.egress_port.0 as usize) < nic_total {
+                    let port_idx = tx.egress_port.0 as usize;
+                    if (control.bridge_nic_mask & (1u8 << port_idx)) == 0 {
+                        continue;
+                    }
+                    port_idx
+                } else {
+                    continue;
+                };
+                if target == egress_nic && out_n < nic_tx_buf.len() {
+                    nic_tx_buf[out_n].copy_from_packet(&tx.packet);
+                    out_n += 1;
+                }
+            }
+            if out_n > 0 {
+                let mut sent = virtio_net::send_tx_batch(egress_nic, &nic_tx_buf[..out_n]);
+                let mut spins = 0usize;
+                while sent < out_n && spins < 2000 {
+                    core::hint::spin_loop();
+                    sent += virtio_net::send_tx_batch(
+                        egress_nic,
+                        &nic_tx_buf[sent..out_n],
+                    );
+                    spins += 1;
+                }
+            }
+        }
+    }
+
     fn interactive_loop() {
         let lan_mac = detect_lan_mac().unwrap_or(MacAddr::ZERO);
         MGMT_LIVE.init(StackConfig::unconfigured(lan_mac));
@@ -2574,8 +2683,56 @@ mod interactive {
             }
 
             // ---- Live L2 bridge data plane -------------------------------------
+            control.refresh_tunnel_underlay_mac();
             if has_nic && control.bridge_active {
                 let nic_total = virtio_net::nic_count().min(virtio_net::MAX_NICS);
+
+                // Handle underlay EtherIP RX from NIC 0 before the per-NIC loop
+                // overwrites rx_frames with frames from other NICs.
+                let mut tun_n = 0usize;
+                if !control.tunnel_disabled {
+                    if let Some(tun_cfg) = control.tunnel {
+                        for frame in rx_frames.iter().take(rx_nic0_count) {
+                            let b = frame.as_slice();
+                            if b.len() >= 14 + 40
+                                && b[12] == 0x86
+                                && b[13] == 0xDD
+                                && (b[14 + 6] == 97 || b[14 + 6] == 44)
+                                && &b[14 + 8..14 + 24] == &tun_cfg.remote_ipv6.0
+                                && &b[14 + 24..14 + 40] == &tun_cfg.local_ipv6.0
+                            {
+                                control.learn_tunnel_underlay_mac(MacAddr::new([
+                                    b[6], b[7], b[8], b[9], b[10], b[11],
+                                ]));
+                                if tun_n < bridge_works.len() {
+                                    bridge_works[tun_n].ingress_port =
+                                        control.tunnel_port_id();
+                                    bridge_works[tun_n].tick = tick_amount;
+                                    bridge_works[tun_n].packet.copy_from_packet(frame);
+                                    tun_n += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                if tun_n > 0 {
+                    let emitted = bridge_worker.process_batch(
+                        &SHARED_LIVE,
+                        &bridge_works[..tun_n],
+                        &mut bridge_tx,
+                    );
+                    if emitted > 0 {
+                        had_activity = true;
+                        emit_bridge_tx(
+                            emitted,
+                            &bridge_tx,
+                            nic_total,
+                            &control,
+                            &mut nic_tx_buf,
+                        );
+                    }
+                }
+
                 for nic_idx in 0..nic_total {
                     if (control.bridge_nic_mask & (1u8 << nic_idx)) == 0 {
                         continue;
@@ -2606,41 +2763,13 @@ mod interactive {
                         continue;
                     }
                     had_activity = true;
-                    for egress_nic in 0..nic_total {
-                        let mut out_n = 0usize;
-                        for tx in bridge_tx.iter().take(emitted) {
-                            let target = if tx.egress_port == control.tunnel_port_id() {
-                                0usize
-                            } else if (tx.egress_port.0 as usize) < nic_total {
-                                let port_idx = tx.egress_port.0 as usize;
-                                if (control.bridge_nic_mask & (1u8 << port_idx)) == 0 {
-                                    continue;
-                                }
-                                port_idx
-                            } else {
-                                continue;
-                            };
-                            if target == egress_nic && out_n < nic_tx_buf.len() {
-                                nic_tx_buf[out_n].copy_from_packet(&tx.packet);
-                                out_n += 1;
-                            }
-                        }
-                        if out_n > 0 {
-                            let mut sent = virtio_net::send_tx_batch(
-                                egress_nic,
-                                &nic_tx_buf[..out_n],
-                            );
-                            let mut spins = 0usize;
-                            while sent < out_n && spins < 2000 {
-                                core::hint::spin_loop();
-                                sent += virtio_net::send_tx_batch(
-                                    egress_nic,
-                                    &nic_tx_buf[sent..out_n],
-                                );
-                                spins += 1;
-                            }
-                        }
-                    }
+                    emit_bridge_tx(
+                        emitted,
+                        &bridge_tx,
+                        nic_total,
+                        &control,
+                        &mut nic_tx_buf,
+                    );
                 }
             }
 

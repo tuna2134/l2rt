@@ -626,6 +626,35 @@ impl<'a> ManagementStack<'a> {
         self.ra_router
     }
 
+    /// Resolve the Ethernet MAC of the next hop for an IPv6 destination.
+    ///
+    /// Prefers a direct NDP entry for the destination, then a route's next
+    /// hop, then the learned Router Advertisement router, then the configured
+    /// IPv6 gateway.
+    pub fn resolve_ipv6_nexthop_mac(&self, dst: Ipv6Addr) -> Option<MacAddr> {
+        if let Some(mac) = self.neighbors.lookup_ndp(dst) {
+            return Some(mac);
+        }
+        if let Some(route) = self.routing.lookup_v6(dst) {
+            if let Some(nh) = route.next_hop {
+                if let Some(mac) = self.neighbors.lookup_ndp(nh) {
+                    return Some(mac);
+                }
+            }
+        }
+        if let Some(router) = self.ra_router {
+            if let Some(mac) = self.neighbors.lookup_ndp(router) {
+                return Some(mac);
+            }
+        }
+        if let Some(gw) = self.config.gateway_v6 {
+            if let Some(mac) = self.neighbors.lookup_ndp(gw) {
+                return Some(mac);
+            }
+        }
+        None
+    }
+
     pub fn effective_ipv4(&self) -> Option<Ipv4Cidr> {
         if self.config.ipv4.addr != Ipv4Addr::UNSPECIFIED && self.config.ipv4.prefix_len > 0 {
             Some(self.config.ipv4)
@@ -1117,6 +1146,7 @@ impl<'a> ManagementStack<'a> {
         }
         let router_lifetime = u16::from_be_bytes([icmp[6], icmp[7]]);
 
+        let mut saw_slla = false;
         let mut off = 16usize;
         while off + 2 <= icmp.len() {
             let opt_type = icmp[off];
@@ -1129,6 +1159,7 @@ impl<'a> ManagementStack<'a> {
                 break;
             }
             if opt_type == 1 && opt_len >= 8 {
+                saw_slla = true;
                 let mut mac_bytes = [0u8; 6];
                 mac_bytes.copy_from_slice(&icmp[off + 2..off + 8]);
                 self.neighbors.update_ndp(
@@ -1164,6 +1195,15 @@ impl<'a> ManagementStack<'a> {
                 }
             }
             off += opt_len;
+        }
+        if !saw_slla && frame.len() >= 14 {
+            let src_mac = MacAddr::new([
+                frame[6], frame[7], frame[8], frame[9], frame[10], frame[11],
+            ]);
+            if !src_mac.is_zero() && !src_mac.is_multicast() {
+                self.neighbors
+                    .update_ndp(router_src, src_mac, now_tick);
+            }
         }
 
         if router_lifetime > 0 {
@@ -1747,6 +1787,62 @@ mod tests {
             .expect("expected default IPv6 route");
         assert_eq!(route.dest, Ipv6Cidr::new(Ipv6Addr::UNSPECIFIED, 0));
         assert_eq!(route.next_hop, Some(Ipv6Addr::new(router_ll)));
+    }
+
+    #[test]
+    fn resolve_ipv6_nexthop_mac_off_link_via_ra_router() {
+        let router_ll: [u8; 16] = [
+            0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0x02, 0, 0, 0xff, 0xfe, 0, 0, 0x02,
+        ];
+        let prefix: [u8; 16] = [
+            0x20, 0x01, 0x0d, 0xb8, 0xab, 0xcd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let off_link = Ipv6Addr::new([
+            0x20, 0x01, 0x0d, 0xb8, 0xab, 0xcd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x99,
+        ]);
+
+        // RA with SLLA option: resolve via the SLLA-advertised router MAC.
+        let mut storage = StackStorage::new();
+        let mut stack = ManagementStack::new(&mut storage, StackConfig::unconfigured(MAC_A));
+        let pio = pio_option(prefix, 64, 0x40, 3600);
+        let sllao = sllao_option(MAC_B.0);
+        let mut opts = [0u8; 40];
+        opts[0..8].copy_from_slice(&sllao);
+        opts[8..40].copy_from_slice(&pio);
+        let mut frame = [0u8; 128];
+        let len = build_ra(&mut frame, MAC_A.0, MAC_B.0, router_ll, 255, 1800, &opts);
+        assert!(stack.push_rx_frame(&frame[..len], 100));
+        assert_eq!(stack.ra_router(), Some(Ipv6Addr::new(router_ll)));
+        assert_eq!(stack.resolve_ipv6_nexthop_mac(off_link), Some(MAC_B));
+
+        // RA without SLLA option: fall back to the Ethernet source MAC.
+        let mut storage_b = StackStorage::new();
+        let mut stack_b = ManagementStack::new(&mut storage_b, StackConfig::unconfigured(MAC_A));
+        let opts_no_slla = pio;
+        let len = build_ra(
+            &mut frame,
+            MAC_A.0,
+            MAC_B.0,
+            router_ll,
+            255,
+            1800,
+            &opts_no_slla,
+        );
+        assert!(stack_b.push_rx_frame(&frame[..len], 100));
+        assert_eq!(stack_b.ra_router(), Some(Ipv6Addr::new(router_ll)));
+        assert_eq!(stack_b.resolve_ipv6_nexthop_mac(off_link), Some(MAC_B));
+    }
+
+    #[test]
+    fn resolve_ipv6_nexthop_mac_on_link_from_ndp() {
+        let mut storage = StackStorage::new();
+        let mut stack = ManagementStack::new(&mut storage, config_a());
+        let on_link = Ipv6Addr::new([
+            0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x42,
+        ]);
+        assert_eq!(stack.resolve_ipv6_nexthop_mac(on_link), None);
+        stack.neighbors_mut().update_ndp(on_link, MAC_B, 100);
+        assert_eq!(stack.resolve_ipv6_nexthop_mac(on_link), Some(MAC_B));
     }
 
     #[test]
