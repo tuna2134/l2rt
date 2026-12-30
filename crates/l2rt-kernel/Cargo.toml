@@ -1,0 +1,12 @@
+[package]
+name = "l2rt-kernel"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = []
+interactive = []
+
+[dependencies]
+l2rt-core = { path = "../l2rt-core" }
+getrandom = { version = "0.4.4", default-features = false }

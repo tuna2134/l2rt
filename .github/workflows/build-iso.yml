@@ -1,0 +1,138 @@
+name: Build l2rt OS ISO
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - 'v*'
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      interactive:
+        description: 'Build interactive installer/live ISO (always built for push/PR; kept for manual runs)'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  test-and-build-iso:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TERM_COLOR: always
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable with UEFI target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-uefi
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install ISO and QEMU tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y xorriso dosfstools mtools ovmf qemu-system-x86
+
+      - name: Run tests
+        run: cargo test -p l2rt-core
+
+      - name: Build selftest ISO
+        run: |
+          set -euo pipefail
+          PROFILE=release ISO_OUT=dist/l2rt-os-selftest.iso ./scripts/build-iso.sh
+
+      - name: Build interactive installer/live ISO
+        env:
+          INTERACTIVE_DISPATCH: ${{ inputs.interactive }}
+        run: |
+          set -euo pipefail
+          FEATURES=interactive PROFILE=release ISO_OUT=dist/l2rt-os.iso ./scripts/build-iso.sh
+
+      - name: Boot-verify selftest ISO in QEMU + OVMF
+        run: |
+          set -euo pipefail
+
+          OVMF=""
+          for candidate in \
+            /usr/share/ovmf/OVMF.fd \
+            /usr/share/OVMF/OVMF.fd \
+            /usr/share/ovmf/x64/OVMF.4m.fd \
+            /usr/share/ovmf/x64/OVMF.fd \
+            /usr/share/ovmf/x64/OVMF_CODE.fd \
+            /usr/share/OVMF/OVMF_CODE.fd; do
+            if [ -f "$candidate" ]; then
+              OVMF="$candidate"
+              break
+            fi
+          done
+
+          if [ -z "$OVMF" ]; then
+            echo "error: OVMF firmware image not found" >&2
+            exit 1
+          fi
+          echo "Using OVMF firmware: $OVMF"
+
+          SERIAL_LOG="dist/selftest-serial.log"
+          rm -f "$SERIAL_LOG"
+
+          set +e
+          timeout 90s qemu-system-x86_64 \
+            -machine q35 \
+            -cpu qemu64,+apic \
+            -smp 4 \
+            -m 256M \
+            -bios "$OVMF" \
+            -cdrom dist/l2rt-os-selftest.iso \
+            -serial file:"$SERIAL_LOG" \
+            -display none \
+            -no-reboot \
+            -device isa-debug-exit,iobase=0xf4,iosize=0x04
+          STATUS=$?
+          set -e
+
+          echo "QEMU exit status: $STATUS"
+          if [ -f "$SERIAL_LOG" ]; then
+            cat "$SERIAL_LOG"
+          else
+            echo "error: serial log was not produced" >&2
+            exit 1
+          fi
+
+          if [ "$STATUS" -ne 33 ]; then
+            echo "error: expected QEMU exit code 33, got $STATUS" >&2
+            exit 1
+          fi
+
+          if ! grep -q "PASS:" "$SERIAL_LOG"; then
+            echo "error: serial log does not contain PASS:" >&2
+            exit 1
+          fi
+
+          echo "Selftest ISO boot verification passed."
+
+      - name: Upload ISO artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: l2rt-os-iso
+          path: |
+            dist/*.iso
+            dist/*.sha256
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/l2rt-os.iso
+            dist/l2rt-os.iso.sha256

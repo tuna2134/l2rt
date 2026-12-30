@@ -1,0 +1,1478 @@
+//! smoltcp-based TCP/IP (IPv4/IPv6), ARP, NDP, ICMP Ping stack.
+//!
+//! All storage is fixed-size and statically borrowed so this module works in
+//! `#![no_std]` builds without heap allocation.
+
+use crate::checksum::{finalize_checksum, ipv4_header_checksum, ones_complement_sum};
+use crate::routing::{Ipv4Addr, Ipv4Cidr, Ipv6Cidr, NeighborTable, RoutingTable};
+use crate::types::{Ipv6Addr, MacAddr, PacketBuf, RouterError, MAX_PACKET_SIZE};
+use smoltcp::iface::{Config, Interface, PollResult, Route, SocketHandle, SocketSet, SocketStorage};
+use smoltcp::phy::{ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken};
+use smoltcp::socket::{icmp, tcp};
+use smoltcp::time::Instant;
+use smoltcp::wire::{
+    EthernetAddress, HardwareAddress, Icmpv4Packet, Icmpv4Repr, Icmpv6Packet, Icmpv6Repr,
+    IpAddress, IpCidr, Ipv4Address, Ipv6Address,
+};
+
+/// Number of received frames the ring PHY can buffer.
+pub const RX_QUEUE_DEPTH: usize = 16;
+/// Number of transmitted frames the ring PHY can buffer.
+pub const TX_QUEUE_DEPTH: usize = 16;
+/// SSH listener port.
+pub const SSH_PORT: u16 = 22;
+/// Static TCP receive buffer size.
+pub const TCP_RX_BUFFER_SIZE: usize = 4096;
+/// Static TCP transmit buffer size.
+pub const TCP_TX_BUFFER_SIZE: usize = 4096;
+/// Static ICMP receive payload buffer size.
+pub const ICMP_RX_BUFFER_SIZE: usize = 1024;
+/// Static ICMP transmit payload buffer size.
+pub const ICMP_TX_BUFFER_SIZE: usize = 1024;
+/// Maximum number of queued ICMP packets per direction.
+pub const ICMP_META_COUNT: usize = 8;
+/// Default ICMP identifier used for the bound ping socket.
+pub const DEFAULT_PING_IDENT: u16 = 0x1234;
+/// Default neighbor aging period in ticks.
+pub const DEFAULT_AGING_TICKS: u64 = 300_000;
+/// Number of outstanding ping requests tracked.
+pub const MAX_PENDING_PINGS: usize = 8;
+/// Number of ping replies ready to be polled.
+pub const MAX_PENDING_REPLIES: usize = 8;
+
+struct PacketQueue<const N: usize> {
+    entries: [PacketBuf; N],
+    head: usize,
+    tail: usize,
+    len: usize,
+}
+
+impl<const N: usize> PacketQueue<N> {
+    const fn new() -> Self {
+        Self {
+            entries: [const { PacketBuf::new() }; N],
+            head: 0,
+            tail: 0,
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, packet: PacketBuf) -> bool {
+        if self.len >= N {
+            return false;
+        }
+        self.entries[self.tail] = packet;
+        self.tail = (self.tail + 1) % N;
+        self.len += 1;
+        true
+    }
+
+    fn pop(&mut self) -> Option<PacketBuf> {
+        if self.len == 0 {
+            return None;
+        }
+        let packet = self.entries[self.head];
+        self.head = (self.head + 1) % N;
+        self.len -= 1;
+        Some(packet)
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn is_full(&self) -> bool {
+        self.len >= N
+    }
+}
+
+/// Fixed-size RX/TX ring device implementing `smoltcp::phy::Device`.
+pub struct RingPhyDevice {
+    rx: PacketQueue<RX_QUEUE_DEPTH>,
+    tx: PacketQueue<TX_QUEUE_DEPTH>,
+}
+
+impl RingPhyDevice {
+    pub const fn new() -> Self {
+        Self {
+            rx: PacketQueue::new(),
+            tx: PacketQueue::new(),
+        }
+    }
+
+    /// Enqueue an incoming Ethernet frame for smoltcp to consume.
+    pub fn push_rx(&mut self, frame: &[u8]) -> bool {
+        if frame.is_empty() || frame.len() > MAX_PACKET_SIZE {
+            return false;
+        }
+        let Ok(packet) = PacketBuf::from_slice(frame) else {
+            return false;
+        };
+        self.rx.push(packet)
+    }
+
+    /// Enqueue an outgoing Ethernet frame.
+    pub fn push_tx(&mut self, frame: &[u8]) -> bool {
+        if frame.is_empty() || frame.len() > MAX_PACKET_SIZE {
+            return false;
+        }
+        let Ok(packet) = PacketBuf::from_slice(frame) else {
+            return false;
+        };
+        self.tx.push(packet)
+    }
+
+    /// Dequeue the next outgoing Ethernet frame.
+    pub fn pop_tx(&mut self) -> Option<PacketBuf> {
+        self.tx.pop()
+    }
+
+    /// Number of frames queued for ingress.
+    pub fn rx_len(&self) -> usize {
+        self.rx.len()
+    }
+
+    /// Number of frames queued for egress.
+    pub fn tx_len(&self) -> usize {
+        self.tx.len()
+    }
+}
+
+impl Default for RingPhyDevice {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// RX token returned by `RingPhyDevice`.
+pub struct RingRxToken {
+    packet: PacketBuf,
+}
+
+impl RxToken for RingRxToken {
+    fn consume<R, F>(self, f: F) -> R
+    where
+        F: FnOnce(&[u8]) -> R,
+    {
+        f(self.packet.as_slice())
+    }
+}
+
+/// TX token returned by `RingPhyDevice`.
+pub struct RingTxToken<'a> {
+    queue: &'a mut PacketQueue<TX_QUEUE_DEPTH>,
+}
+
+impl TxToken for RingTxToken<'_> {
+    fn consume<R, F>(self, len: usize, f: F) -> R
+    where
+        F: FnOnce(&mut [u8]) -> R,
+    {
+        let mut packet = PacketBuf::new();
+        let capped = len.min(MAX_PACKET_SIZE);
+        let result = f(&mut packet.data[..capped]);
+        packet.len = capped;
+        let _ = self.queue.push(packet);
+        result
+    }
+}
+
+impl Device for RingPhyDevice {
+    type RxToken<'a>
+        = RingRxToken
+    where
+        Self: 'a;
+    type TxToken<'a>
+        = RingTxToken<'a>
+    where
+        Self: 'a;
+
+    fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        if self.rx.is_empty() || self.tx.is_full() {
+            return None;
+        }
+        let packet = self.rx.pop()?;
+        Some((
+            RingRxToken { packet },
+            RingTxToken {
+                queue: &mut self.tx,
+            },
+        ))
+    }
+
+    fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {
+        if self.tx.is_full() {
+            return None;
+        }
+        Some(RingTxToken {
+            queue: &mut self.tx,
+        })
+    }
+
+    fn capabilities(&self) -> DeviceCapabilities {
+        let mut caps = DeviceCapabilities::default();
+        caps.medium = Medium::Ethernet;
+        caps.max_transmission_unit = 1514;
+        caps.max_burst_size = Some(TX_QUEUE_DEPTH);
+        caps.checksum = ChecksumCapabilities::default();
+        caps
+    }
+}
+
+/// Configuration for a [`ManagementStack`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StackConfig {
+    pub mac: MacAddr,
+    pub ipv4: Ipv4Cidr,
+    pub ipv6: Ipv6Cidr,
+    /// Explicit link-local address; when `None`, an EUI-64 address derived from
+    /// `mac` is used.
+    pub link_local: Option<Ipv6Addr>,
+    pub gateway_v4: Option<Ipv4Addr>,
+    pub gateway_v6: Option<Ipv6Addr>,
+    pub ping_ident: u16,
+    pub aging_ticks: u64,
+}
+
+impl StackConfig {
+    pub const fn new(mac: MacAddr, ipv4: Ipv4Cidr, ipv6: Ipv6Cidr) -> Self {
+        Self {
+            mac,
+            ipv4,
+            ipv6,
+            link_local: None,
+            gateway_v4: None,
+            gateway_v6: None,
+            ping_ident: DEFAULT_PING_IDENT,
+            aging_ticks: DEFAULT_AGING_TICKS,
+        }
+    }
+
+    pub const fn with_gateway_v4(mut self, gateway: Ipv4Addr) -> Self {
+        self.gateway_v4 = Some(gateway);
+        self
+    }
+
+    pub const fn with_gateway_v6(mut self, gateway: Ipv6Addr) -> Self {
+        self.gateway_v6 = Some(gateway);
+        self
+    }
+
+    pub const fn with_link_local(mut self, addr: Ipv6Addr) -> Self {
+        self.link_local = Some(addr);
+        self
+    }
+
+    pub const fn with_ping_ident(mut self, ident: u16) -> Self {
+        self.ping_ident = ident;
+        self
+    }
+
+    pub const fn with_aging_ticks(mut self, ticks: u64) -> Self {
+        self.aging_ticks = ticks;
+        self
+    }
+}
+
+/// Compute the standard EUI-64 based link-local address (`fe80::/64`) for a MAC.
+pub fn link_local_from_mac(mac: MacAddr) -> Ipv6Addr {
+    let m = mac.0;
+    Ipv6Addr([
+        0xfe,
+        0x80,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        m[0] ^ 0x02,
+        m[1],
+        m[2],
+        0xff,
+        0xfe,
+        m[3],
+        m[4],
+        m[5],
+    ])
+}
+
+/// Static storage backing all smoltcp socket buffers for one stack.
+///
+/// The lifetime parameter is tied to the borrow handed to [`ManagementStack::new`].
+pub struct StackStorage<'a> {
+    tcp_rx: [u8; TCP_RX_BUFFER_SIZE],
+    tcp_tx: [u8; TCP_TX_BUFFER_SIZE],
+    icmp_rx_payload: [u8; ICMP_RX_BUFFER_SIZE],
+    icmp_tx_payload: [u8; ICMP_TX_BUFFER_SIZE],
+    icmp_rx_meta: [icmp::PacketMetadata; ICMP_META_COUNT],
+    icmp_tx_meta: [icmp::PacketMetadata; ICMP_META_COUNT],
+    socket_storage: [SocketStorage<'a>; 2],
+}
+
+impl<'a> StackStorage<'a> {
+    pub const fn new() -> Self {
+        Self {
+            tcp_rx: [0u8; TCP_RX_BUFFER_SIZE],
+            tcp_tx: [0u8; TCP_TX_BUFFER_SIZE],
+            icmp_rx_payload: [0u8; ICMP_RX_BUFFER_SIZE],
+            icmp_tx_payload: [0u8; ICMP_TX_BUFFER_SIZE],
+            icmp_rx_meta: [icmp::PacketMetadata::EMPTY; ICMP_META_COUNT],
+            icmp_tx_meta: [icmp::PacketMetadata::EMPTY; ICMP_META_COUNT],
+            socket_storage: [SocketStorage::EMPTY, SocketStorage::EMPTY],
+        }
+    }
+}
+
+impl Default for StackStorage<'_> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Result of a completed ICMP echo request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PingReply {
+    pub is_ipv6: bool,
+    pub src_v4: [u8; 4],
+    pub src_v6: [u8; 16],
+    pub ident: u16,
+    pub seq: u16,
+    pub rtt_ms: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PendingPing {
+    valid: bool,
+    is_ipv6: bool,
+    dst_v4: [u8; 4],
+    dst_v6: [u8; 16],
+    ident: u16,
+    seq: u16,
+    sent_ms: i64,
+}
+
+impl PendingPing {
+    const EMPTY: Self = Self {
+        valid: false,
+        is_ipv6: false,
+        dst_v4: [0; 4],
+        dst_v6: [0; 16],
+        ident: 0,
+        seq: 0,
+        sent_ms: 0,
+    };
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PendingReply {
+    valid: bool,
+    reply: PingReply,
+    sent_ms: i64,
+}
+
+impl PendingReply {
+    const EMPTY: Self = Self {
+        valid: false,
+        reply: PingReply {
+            is_ipv6: false,
+            src_v4: [0; 4],
+            src_v6: [0; 16],
+            ident: 0,
+            seq: 0,
+            rtt_ms: 0,
+        },
+        sent_ms: 0,
+    };
+}
+
+/// A small management stack (SSH TCP listener on port 22 + ICMP ping)
+/// running on top of smoltcp with fixed-size buffers.
+pub struct ManagementStack<'a> {
+    iface: Interface,
+    device: RingPhyDevice,
+    sockets: SocketSet<'a>,
+    tcp_handle: SocketHandle,
+    icmp_handle: SocketHandle,
+    routing: RoutingTable,
+    neighbors: NeighborTable,
+    config: StackConfig,
+    link_local: Ipv6Addr,
+    assigned_v6: Ipv6Addr,
+    pending_pings: [PendingPing; MAX_PENDING_PINGS],
+    next_ping_slot: usize,
+    pending_replies: [PendingReply; MAX_PENDING_REPLIES],
+    next_reply_slot: usize,
+}
+
+fn smoltcp_v4(addr: Ipv4Addr) -> Ipv4Address {
+    Ipv4Address::new(addr.0[0], addr.0[1], addr.0[2], addr.0[3])
+}
+
+fn smoltcp_v6(addr: Ipv6Addr) -> Ipv6Address {
+    Ipv6Address::from(addr.0)
+}
+
+fn is_link_local_v6(addr: Ipv6Addr) -> bool {
+    addr.0[0] == 0xfe && (addr.0[1] & 0xc0) == 0x80
+}
+
+impl<'a> ManagementStack<'a> {
+    /// Create a stack using externally owned fixed socket storage.
+    pub fn new(storage: &'a mut StackStorage<'a>, config: StackConfig) -> Self {
+        let StackStorage {
+            tcp_rx,
+            tcp_tx,
+            icmp_rx_payload,
+            icmp_tx_payload,
+            icmp_rx_meta,
+            icmp_tx_meta,
+            socket_storage,
+        } = storage;
+
+        let link_local = config
+            .link_local
+            .unwrap_or_else(|| link_local_from_mac(config.mac));
+        let configured_v6_unspecified = config.ipv6.addr == Ipv6Addr::UNSPECIFIED;
+        let assigned_v6 = if configured_v6_unspecified {
+            link_local
+        } else {
+            config.ipv6.addr
+        };
+        let v6_prefix = if configured_v6_unspecified {
+            64u8
+        } else {
+            config.ipv6.prefix_len.min(128)
+        };
+
+        let mut device = RingPhyDevice::new();
+        let mut iface_config = Config::new(HardwareAddress::Ethernet(EthernetAddress(config.mac.0)));
+        iface_config.random_seed = 0x4c32_5254_0000_0001u64
+            ^ u64::from_be_bytes([
+                0,
+                0,
+                config.mac.0[0],
+                config.mac.0[1],
+                config.mac.0[2],
+                config.mac.0[3],
+                config.mac.0[4],
+                config.mac.0[5],
+            ]);
+        let mut iface = Interface::new(iface_config, &mut device, Instant::from_millis(0));
+
+        let v4_prefix = config.ipv4.prefix_len.min(32);
+        iface.update_ip_addrs(|addrs| {
+            let _ = addrs.push(IpCidr::Ipv4(smoltcp::wire::Ipv4Cidr::new(
+                smoltcp_v4(config.ipv4.addr),
+                v4_prefix,
+            )));
+            let _ = addrs.push(IpCidr::Ipv6(smoltcp::wire::Ipv6Cidr::new(
+                smoltcp_v6(assigned_v6),
+                v6_prefix,
+            )));
+        });
+        // The smoltcp build has only two address slots (IPv4 + one IPv6), so
+        // enable AnyIP to also accept the link-local address (and the other
+        // family address) on the wire.
+        iface.set_any_ip(true);
+
+        if let Some(gw) = config.gateway_v4 {
+            let _ = iface
+                .routes_mut()
+                .add_default_ipv4_route(smoltcp_v4(gw));
+        }
+        if let Some(gw) = config.gateway_v6 {
+            let _ = iface
+                .routes_mut()
+                .add_default_ipv6_route(smoltcp_v6(gw));
+        }
+
+        let mut tcp_socket = tcp::Socket::new(
+            tcp::SocketBuffer::new(&mut tcp_rx[..]),
+            tcp::SocketBuffer::new(&mut tcp_tx[..]),
+        );
+        let _ = tcp_socket.listen(SSH_PORT);
+
+        let mut icmp_socket = icmp::Socket::new(
+            icmp::PacketBuffer::new(&mut icmp_rx_meta[..], &mut icmp_rx_payload[..]),
+            icmp::PacketBuffer::new(&mut icmp_tx_meta[..], &mut icmp_tx_payload[..]),
+        );
+        let _ = icmp_socket.bind(icmp::Endpoint::Ident(config.ping_ident));
+
+        let mut sockets = SocketSet::new(&mut socket_storage[..]);
+        let tcp_handle = sockets.add(tcp_socket);
+        let icmp_handle = sockets.add(icmp_socket);
+
+        Self {
+            iface,
+            device,
+            sockets,
+            tcp_handle,
+            icmp_handle,
+            routing: RoutingTable::new(),
+            neighbors: NeighborTable::new(config.aging_ticks),
+            config,
+            link_local,
+            assigned_v6,
+            pending_pings: [PendingPing::EMPTY; MAX_PENDING_PINGS],
+            next_ping_slot: 0,
+            pending_replies: [PendingReply::EMPTY; MAX_PENDING_REPLIES],
+            next_reply_slot: 0,
+        }
+    }
+
+    pub fn mac(&self) -> MacAddr {
+        self.config.mac
+    }
+
+    pub fn ipv4_addr(&self) -> Ipv4Addr {
+        self.config.ipv4.addr
+    }
+
+    pub fn ipv6_addr(&self) -> Ipv6Addr {
+        self.config.ipv6.addr
+    }
+
+    /// The effective link-local IPv6 address (explicit or derived from MAC).
+    pub fn link_local_ipv6(&self) -> Ipv6Addr {
+        self.link_local
+    }
+
+    pub fn routing(&self) -> &RoutingTable {
+        &self.routing
+    }
+
+    pub fn routing_mut(&mut self) -> &mut RoutingTable {
+        &mut self.routing
+    }
+
+    pub fn routing_table(&self) -> &RoutingTable {
+        &self.routing
+    }
+
+    pub fn routing_table_mut(&mut self) -> &mut RoutingTable {
+        &mut self.routing
+    }
+
+    pub fn neighbors(&self) -> &NeighborTable {
+        &self.neighbors
+    }
+
+    pub fn neighbors_mut(&mut self) -> &mut NeighborTable {
+        &mut self.neighbors
+    }
+
+    pub fn neighbor_table(&self) -> &NeighborTable {
+        &self.neighbors
+    }
+
+    pub fn neighbor_table_mut(&mut self) -> &mut NeighborTable {
+        &mut self.neighbors
+    }
+
+    /// Number of frames currently queued for smoltcp ingress.
+    pub fn rx_pending(&self) -> usize {
+        self.device.rx_len()
+    }
+
+    /// Number of frames currently queued for egress.
+    pub fn tx_pending(&self) -> usize {
+        self.device.tx_len()
+    }
+
+    /// Feed an Ethernet frame into the stack. The frame is also snooped into
+    /// the ARP/NDP neighbor table before being queued for smoltcp.
+    pub fn push_rx_frame(&mut self, frame: &[u8], now_tick: u64) -> bool {
+        self.neighbors.snoop_eth_frame(frame, now_tick);
+        self.handle_icmp_echo(frame);
+        self.proxy_ndp_solicit(frame);
+        self.device.push_rx(frame)
+    }
+
+    /// Pop the next Ethernet frame produced by the stack.
+    pub fn pop_tx_frame(&mut self) -> Option<PacketBuf> {
+        self.device.pop_tx()
+    }
+
+    /// Poll the interface and sockets. Returns true if any work/state changed.
+    pub fn poll(&mut self, now_ms: i64) -> bool {
+        let before_rx = self.device.rx_len();
+        let before_tx = self.device.tx_len();
+        let now = Instant::from_millis(now_ms.max(0));
+        let poll_result = self.iface.poll(now, &mut self.device, &mut self.sockets);
+
+        let mut changed = matches!(poll_result, PollResult::SocketStateChanged);
+
+        // Auto re-listen on port 22 once a connection has fully closed.
+        let tcp_socket = self.sockets.get_mut::<tcp::Socket>(self.tcp_handle);
+        if !tcp_socket.is_open() {
+            let _ = tcp_socket.listen(SSH_PORT);
+            changed = true;
+        }
+
+        // Keep the ICMP socket's receive ring drained; ping replies are also
+        // captured directly by the raw frame snooper so that any identifier is
+        // supported.
+        let icmp_socket = self.sockets.get_mut::<icmp::Socket>(self.icmp_handle);
+        while icmp_socket.recv().is_ok() {}
+
+        changed || before_rx != self.device.rx_len() || before_tx != self.device.tx_len()
+    }
+
+    fn ensure_direct_route_v4(&mut self, dst: Ipv4Addr) {
+        if self.config.gateway_v4.is_some() || self.config.ipv4.matches(dst) {
+            return;
+        }
+        let cidr = IpCidr::Ipv4(smoltcp::wire::Ipv4Cidr::new(smoltcp_v4(dst), 32));
+        self.install_route(cidr, IpAddress::Ipv4(smoltcp_v4(dst)));
+    }
+
+    fn ensure_direct_route_v6(&mut self, dst: Ipv6Addr) {
+        let direct = is_link_local_v6(dst)
+            || (self.config.gateway_v6.is_none() && !self.config.ipv6.matches(dst));
+        if !direct {
+            return;
+        }
+        let cidr = IpCidr::Ipv6(smoltcp::wire::Ipv6Cidr::new(smoltcp_v6(dst), 128));
+        self.install_route(cidr, IpAddress::Ipv6(smoltcp_v6(dst)));
+    }
+
+    fn install_route(&mut self, cidr: IpCidr, via: IpAddress) {
+        self.iface.routes_mut().update(|routes| {
+            if let Some(existing) = routes.iter_mut().find(|route| route.cidr == cidr) {
+                existing.via_router = via;
+                return;
+            }
+            if routes.is_full() {
+                // Evict a previous host route if one exists to avoid growing
+                // the table forever.
+                if let Some(pos) = routes
+                    .iter()
+                    .position(|r| r.cidr.prefix_len() == 32 || r.cidr.prefix_len() == 128)
+                {
+                    routes.remove(pos);
+                }
+            }
+            let _ = routes.push(Route {
+                cidr,
+                via_router: via,
+                preferred_until: None,
+                expires_at: None,
+            });
+        });
+    }
+
+    fn record_pending_ping(
+        &mut self,
+        is_ipv6: bool,
+        dst_v4: [u8; 4],
+        dst_v6: [u8; 16],
+        ident: u16,
+        seq: u16,
+        now_ms: i64,
+    ) {
+        for entry in self.pending_pings.iter_mut() {
+            if entry.valid
+                && entry.is_ipv6 == is_ipv6
+                && entry.ident == ident
+                && entry.seq == seq
+            {
+                entry.dst_v4 = dst_v4;
+                entry.dst_v6 = dst_v6;
+                entry.sent_ms = now_ms;
+                return;
+            }
+        }
+        let idx = if let Some(pos) = self.pending_pings.iter().position(|p| !p.valid) {
+            pos
+        } else {
+            let pos = self.next_ping_slot;
+            self.next_ping_slot = (self.next_ping_slot + 1) % MAX_PENDING_PINGS;
+            pos
+        };
+        self.pending_pings[idx] = PendingPing {
+            valid: true,
+            is_ipv6,
+            dst_v4,
+            dst_v6,
+            ident,
+            seq,
+            sent_ms: now_ms,
+        };
+    }
+
+    fn enqueue_reply(&mut self, reply: PingReply, sent_ms: i64) {
+        let idx = if let Some(pos) = self.pending_replies.iter().position(|r| !r.valid) {
+            pos
+        } else {
+            let pos = self.next_reply_slot;
+            self.next_reply_slot = (self.next_reply_slot + 1) % MAX_PENDING_REPLIES;
+            pos
+        };
+        self.pending_replies[idx] = PendingReply {
+            valid: true,
+            reply,
+            sent_ms,
+        };
+    }
+
+    /// Send an ICMPv4 echo request.
+    pub fn send_ping_ipv4(
+        &mut self,
+        dst: [u8; 4],
+        ident: u16,
+        seq: u16,
+        now_ms: i64,
+    ) -> Result<(), RouterError> {
+        let dst_addr = Ipv4Addr(dst);
+        if dst_addr.is_unspecified() {
+            return Err(RouterError::AddressMismatch);
+        }
+        self.ensure_direct_route_v4(dst_addr);
+
+        let payload = *b"l2rtping";
+        let repr = Icmpv4Repr::EchoRequest {
+            ident,
+            seq_no: seq,
+            data: &payload,
+        };
+        let len = repr.buffer_len();
+        let mut buf = [0u8; 32];
+        {
+            let mut packet = Icmpv4Packet::new_unchecked(&mut buf[..len]);
+            repr.emit(&mut packet, &ChecksumCapabilities::default());
+        }
+        let dst_ip = IpAddress::Ipv4(smoltcp_v4(dst_addr));
+        let socket = self.sockets.get_mut::<icmp::Socket>(self.icmp_handle);
+        socket
+            .send_slice(&buf[..len], dst_ip)
+            .map_err(|_| RouterError::BufferFull)?;
+        self.record_pending_ping(false, dst, [0u8; 16], ident, seq, now_ms);
+        Ok(())
+    }
+
+    /// Send an ICMPv6 echo request.
+    pub fn send_ping_ipv6(
+        &mut self,
+        dst: [u8; 16],
+        ident: u16,
+        seq: u16,
+        now_ms: i64,
+    ) -> Result<(), RouterError> {
+        let dst_addr = Ipv6Addr(dst);
+        if dst_addr == Ipv6Addr::UNSPECIFIED {
+            return Err(RouterError::AddressMismatch);
+        }
+        self.ensure_direct_route_v6(dst_addr);
+
+        let payload = *b"l2rtping";
+        let repr = Icmpv6Repr::EchoRequest {
+            ident,
+            seq_no: seq,
+            data: &payload,
+        };
+        let len = repr.buffer_len();
+        let src_ip = smoltcp_v6(self.assigned_v6);
+        let dst_ip = smoltcp_v6(dst_addr);
+        let mut buf = [0u8; 32];
+        {
+            let mut packet = Icmpv6Packet::new_unchecked(&mut buf[..len]);
+            repr.emit(
+                &src_ip,
+                &dst_ip,
+                &mut packet,
+                &ChecksumCapabilities::default(),
+            );
+        }
+        let socket = self.sockets.get_mut::<icmp::Socket>(self.icmp_handle);
+        socket
+            .send_slice(&buf[..len], IpAddress::Ipv6(dst_ip))
+            .map_err(|_| RouterError::BufferFull)?;
+        self.record_pending_ping(true, [0u8; 4], dst, ident, seq, now_ms);
+        Ok(())
+    }
+
+    /// Poll for the next completed ping reply.
+    pub fn poll_ping_reply(&mut self, now_ms: i64) -> Option<PingReply> {
+        for idx in 0..MAX_PENDING_REPLIES {
+            if self.pending_replies[idx].valid {
+                let entry = self.pending_replies[idx];
+                self.pending_replies[idx].valid = false;
+                let delta = now_ms.saturating_sub(entry.sent_ms);
+                let mut reply = entry.reply;
+                reply.rtt_ms = if delta > 0 {
+                    delta.min(u32::MAX as i64) as u32
+                } else {
+                    0
+                };
+                return Some(reply);
+            }
+        }
+        None
+    }
+
+    fn find_and_complete_pending(&mut self, info: &EchoInfo) {
+        let reply = PingReply {
+            is_ipv6: info.is_ipv6,
+            src_v4: info.src_v4,
+            src_v6: info.src_v6,
+            ident: info.ident,
+            seq: info.seq,
+            rtt_ms: 0,
+        };
+        for entry in self.pending_pings.iter_mut() {
+            if !entry.valid
+                || entry.is_ipv6 != info.is_ipv6
+                || entry.ident != info.ident
+                || entry.seq != info.seq
+            {
+                continue;
+            }
+            let src_matches = if info.is_ipv6 {
+                entry.dst_v6 == info.src_v6
+            } else {
+                entry.dst_v4 == info.src_v4
+            };
+            if !src_matches {
+                continue;
+            }
+            let sent_ms = entry.sent_ms;
+            entry.valid = false;
+            self.enqueue_reply(reply, sent_ms);
+            return;
+        }
+    }
+
+    fn handle_icmp_echo(&mut self, frame: &[u8]) {
+        let Some(info) = parse_echo_frame(frame) else {
+            return;
+        };
+        if info.msg_type == 0 || info.msg_type == 129 {
+            self.find_and_complete_pending(&info);
+        } else if info.msg_type == 8 || info.msg_type == 128 {
+            let mut reply = [0u8; MAX_PACKET_SIZE];
+            if let Some(len) = build_echo_reply(frame, &info, self.config.mac.0, &mut reply) {
+                self.device.push_tx(&reply[..len]);
+            }
+        }
+    }
+
+    fn proxy_ndp_solicit(&mut self, frame: &[u8]) {
+        if self.link_local == self.assigned_v6 {
+            return;
+        }
+        let mut reply = [0u8; MAX_PACKET_SIZE];
+        if let Some(len) =
+            build_ndp_na(frame, self.config.mac.0, self.link_local, &mut reply)
+        {
+            self.device.push_tx(&reply[..len]);
+        }
+    }
+
+    /// Establish the management TCP connection from this stack as client.
+    pub fn ssh_connect_v4(
+        &mut self,
+        dst: [u8; 4],
+        dst_port: u16,
+        local_port: u16,
+    ) -> Result<(), RouterError> {
+        let dst_addr = Ipv4Addr(dst);
+        if dst_addr.is_unspecified() || dst_port == 0 || local_port == 0 {
+            return Err(RouterError::AddressMismatch);
+        }
+        self.ensure_direct_route_v4(dst_addr);
+        let remote = smoltcp::wire::IpEndpoint::new(
+            IpAddress::Ipv4(smoltcp_v4(dst_addr)),
+            dst_port,
+        );
+        let tcp_socket = self.sockets.get_mut::<tcp::Socket>(self.tcp_handle);
+        if tcp_socket.is_open() {
+            tcp_socket.abort();
+        }
+        tcp_socket
+            .connect(self.iface.context(), remote, local_port)
+            .map_err(|_| RouterError::AddressMismatch)
+    }
+
+    /// Establish the management TCP connection over IPv6 from this stack.
+    pub fn ssh_connect_v6(
+        &mut self,
+        dst: [u8; 16],
+        dst_port: u16,
+        local_port: u16,
+    ) -> Result<(), RouterError> {
+        let dst_addr = Ipv6Addr(dst);
+        if dst_addr == Ipv6Addr::UNSPECIFIED || dst_port == 0 || local_port == 0 {
+            return Err(RouterError::AddressMismatch);
+        }
+        self.ensure_direct_route_v6(dst_addr);
+        let remote = smoltcp::wire::IpEndpoint::new(
+            IpAddress::Ipv6(smoltcp_v6(dst_addr)),
+            dst_port,
+        );
+        let tcp_socket = self.sockets.get_mut::<tcp::Socket>(self.tcp_handle);
+        if tcp_socket.is_open() {
+            tcp_socket.abort();
+        }
+        tcp_socket
+            .connect(self.iface.context(), remote, local_port)
+            .map_err(|_| RouterError::AddressMismatch)
+    }
+
+    pub fn ssh_is_connected(&self) -> bool {
+        let tcp_socket = self.sockets.get::<tcp::Socket>(self.tcp_handle);
+        matches!(tcp_socket.state(), tcp::State::Established)
+    }
+
+    pub fn ssh_recv(&mut self, buf: &mut [u8]) -> usize {
+        if buf.is_empty() {
+            return 0;
+        }
+        let tcp_socket = self.sockets.get_mut::<tcp::Socket>(self.tcp_handle);
+        match tcp_socket.recv_slice(buf) {
+            Ok(n) => n,
+            Err(_) => 0,
+        }
+    }
+
+    pub fn ssh_send(&mut self, data: &[u8]) -> usize {
+        if data.is_empty() {
+            return 0;
+        }
+        let tcp_socket = self.sockets.get_mut::<tcp::Socket>(self.tcp_handle);
+        match tcp_socket.send_slice(data) {
+            Ok(n) => n,
+            Err(_) => 0,
+        }
+    }
+
+    pub fn ssh_close(&mut self) {
+        let tcp_socket = self.sockets.get_mut::<tcp::Socket>(self.tcp_handle);
+        tcp_socket.close();
+    }
+}
+
+struct EchoInfo {
+    is_ipv6: bool,
+    eth_src: [u8; 6],
+    src_v4: [u8; 4],
+    dst_v4: [u8; 4],
+    src_v6: [u8; 16],
+    dst_v6: [u8; 16],
+    msg_type: u8,
+    ident: u16,
+    seq: u16,
+    ip_header_len: usize,
+    icmp_offset: usize,
+    icmp_len: usize,
+}
+
+impl EchoInfo {
+    const EMPTY: Self = Self {
+        is_ipv6: false,
+        eth_src: [0; 6],
+        src_v4: [0; 4],
+        dst_v4: [0; 4],
+        src_v6: [0; 16],
+        dst_v6: [0; 16],
+        msg_type: 0,
+        ident: 0,
+        seq: 0,
+        ip_header_len: 0,
+        icmp_offset: 0,
+        icmp_len: 0,
+    };
+}
+
+fn parse_echo_frame(frame: &[u8]) -> Option<EchoInfo> {
+    if frame.len() < 14 {
+        return None;
+    }
+    let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
+    let mut eth_src = [0u8; 6];
+    eth_src.copy_from_slice(&frame[6..12]);
+    let mut info = EchoInfo::EMPTY;
+    info.eth_src = eth_src;
+
+    match ethertype {
+        0x0800 => {
+            if frame.len() < 14 + 20 {
+                return None;
+            }
+            let ip = &frame[14..];
+            if (ip[0] >> 4) != 4 {
+                return None;
+            }
+            let ihl = (ip[0] & 0x0f) as usize * 4;
+            if ihl < 20 || ip.len() < ihl + 8 || ip[9] != 1 {
+                return None;
+            }
+            let total_len = u16::from_be_bytes([ip[2], ip[3]]) as usize;
+            let avail = core::cmp::min(ip.len(), total_len);
+            if avail < ihl + 8 {
+                return None;
+            }
+            let icmp = &ip[ihl..avail];
+            let msg_type = icmp[0];
+            if (msg_type != 0 && msg_type != 8) || icmp[1] != 0 {
+                return None;
+            }
+            info.is_ipv6 = false;
+            info.src_v4.copy_from_slice(&ip[12..16]);
+            info.dst_v4.copy_from_slice(&ip[16..20]);
+            info.msg_type = msg_type;
+            info.ident = u16::from_be_bytes([icmp[4], icmp[5]]);
+            info.seq = u16::from_be_bytes([icmp[6], icmp[7]]);
+            info.ip_header_len = ihl;
+            info.icmp_offset = 14 + ihl;
+            info.icmp_len = icmp.len();
+            Some(info)
+        }
+        0x86DD => {
+            if frame.len() < 14 + 40 + 8 {
+                return None;
+            }
+            let ip = &frame[14..];
+            if (ip[0] >> 4) != 6 || ip[6] != 58 {
+                return None;
+            }
+            let payload_len = u16::from_be_bytes([ip[4], ip[5]]) as usize;
+            if payload_len < 8 || ip.len() < 40 + 8 {
+                return None;
+            }
+            let avail = core::cmp::min(ip.len(), 40 + payload_len);
+            if avail < 40 + 8 {
+                return None;
+            }
+            let icmp = &ip[40..avail];
+            let msg_type = icmp[0];
+            if (msg_type != 128 && msg_type != 129) || icmp[1] != 0 {
+                return None;
+            }
+            info.is_ipv6 = true;
+            info.src_v6.copy_from_slice(&ip[8..24]);
+            info.dst_v6.copy_from_slice(&ip[24..40]);
+            info.msg_type = msg_type;
+            info.ident = u16::from_be_bytes([icmp[4], icmp[5]]);
+            info.seq = u16::from_be_bytes([icmp[6], icmp[7]]);
+            info.ip_header_len = 40;
+            info.icmp_offset = 14 + 40;
+            info.icmp_len = icmp.len();
+            Some(info)
+        }
+        _ => None,
+    }
+}
+
+fn icmpv6_checksum(src: &[u8; 16], dst: &[u8; 16], icmp: &[u8]) -> u16 {
+    let mut sum = ones_complement_sum(src);
+    sum += ones_complement_sum(dst);
+    let len = icmp.len() as u32;
+    sum += (len >> 16) & 0xffff;
+    sum += len & 0xffff;
+    // Three zero bytes followed by next header = 58 (ICMPv6).
+    sum += 58;
+    sum += ones_complement_sum(icmp);
+    finalize_checksum(sum)
+}
+
+fn build_echo_reply(
+    frame: &[u8],
+    info: &EchoInfo,
+    my_mac: [u8; 6],
+    out: &mut [u8],
+) -> Option<usize> {
+    if frame.len() < info.icmp_offset + info.icmp_len {
+        return None;
+    }
+    let icmp_len = info.icmp_len;
+    if info.is_ipv6 {
+        let total = 14 + 40 + icmp_len;
+        if total > out.len() {
+            return None;
+        }
+        out[0..6].copy_from_slice(&info.eth_src);
+        out[6..12].copy_from_slice(&my_mac);
+        out[12..14].copy_from_slice(&0x86DDu16.to_be_bytes());
+        let ip = &mut out[14..54];
+        ip.fill(0);
+        ip[0] = 0x60;
+        ip[4..6].copy_from_slice(&(icmp_len as u16).to_be_bytes());
+        ip[6] = 58;
+        ip[7] = 64;
+        ip[8..24].copy_from_slice(&info.dst_v6);
+        ip[24..40].copy_from_slice(&info.src_v6);
+        let icmp = &mut out[54..54 + icmp_len];
+        icmp.copy_from_slice(&frame[info.icmp_offset..info.icmp_offset + icmp_len]);
+        icmp[0] = 129;
+        icmp[1] = 0;
+        icmp[2] = 0;
+        icmp[3] = 0;
+        let csum = icmpv6_checksum(&info.dst_v6, &info.src_v6, icmp);
+        icmp[2..4].copy_from_slice(&csum.to_be_bytes());
+        Some(total)
+    } else {
+        let ip_hdr_len = info.ip_header_len;
+        if ip_hdr_len < 20 {
+            return None;
+        }
+        let total = 14 + ip_hdr_len + icmp_len;
+        if total > out.len() {
+            return None;
+        }
+        out[0..6].copy_from_slice(&info.eth_src);
+        out[6..12].copy_from_slice(&my_mac);
+        out[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+        out[14..14 + ip_hdr_len].copy_from_slice(&frame[14..14 + ip_hdr_len]);
+        let ip = &mut out[14..14 + ip_hdr_len];
+        ip[2..4].copy_from_slice(&((ip_hdr_len + icmp_len) as u16).to_be_bytes());
+        ip[6..8].copy_from_slice(&0u16.to_be_bytes());
+        ip[8] = 64;
+        ip[10] = 0;
+        ip[11] = 0;
+        ip[12..16].copy_from_slice(&info.dst_v4);
+        ip[16..20].copy_from_slice(&info.src_v4);
+        let csum = ipv4_header_checksum(ip);
+        ip[10..12].copy_from_slice(&csum.to_be_bytes());
+
+        let icmp = &mut out[14 + ip_hdr_len..14 + ip_hdr_len + icmp_len];
+        icmp.copy_from_slice(&frame[info.icmp_offset..info.icmp_offset + icmp_len]);
+        icmp[0] = 0;
+        icmp[1] = 0;
+        icmp[2] = 0;
+        icmp[3] = 0;
+        let csum = finalize_checksum(ones_complement_sum(icmp));
+        icmp[2..4].copy_from_slice(&csum.to_be_bytes());
+        Some(total)
+    }
+}
+
+fn build_ndp_na(
+    frame: &[u8],
+    my_mac: [u8; 6],
+    target: Ipv6Addr,
+    out: &mut [u8],
+) -> Option<usize> {
+    if frame.len() < 14 + 40 + 24 {
+        return None;
+    }
+    if u16::from_be_bytes([frame[12], frame[13]]) != 0x86DD {
+        return None;
+    }
+    let ip = &frame[14..];
+    if (ip[0] >> 4) != 6 || ip[6] != 58 || ip[7] != 255 {
+        return None;
+    }
+    let payload_len = u16::from_be_bytes([ip[4], ip[5]]) as usize;
+    let avail = core::cmp::min(ip.len(), 40 + payload_len);
+    if avail < 40 + 24 {
+        return None;
+    }
+    let icmp = &ip[40..avail];
+    if icmp[0] != 135 || icmp[1] != 0 {
+        return None;
+    }
+    if &icmp[8..24] != &target.0 {
+        return None;
+    }
+    let source_ip: [u8; 16] = ip[8..24].try_into().ok()?;
+    if source_ip == [0u8; 16] {
+        return None;
+    }
+
+    let total = 14 + 40 + 32;
+    if total > out.len() {
+        return None;
+    }
+    out[0..6].copy_from_slice(&frame[6..12]);
+    out[6..12].copy_from_slice(&my_mac);
+    out[12..14].copy_from_slice(&0x86DDu16.to_be_bytes());
+
+    let reply_ip = &mut out[14..54];
+    reply_ip.fill(0);
+    reply_ip[0] = 0x60;
+    reply_ip[4..6].copy_from_slice(&32u16.to_be_bytes());
+    reply_ip[6] = 58;
+    reply_ip[7] = 255;
+    reply_ip[8..24].copy_from_slice(&target.0);
+    reply_ip[24..40].copy_from_slice(&source_ip);
+
+    let na = &mut out[54..86];
+    na.fill(0);
+    na[0] = 136;
+    na[1] = 0;
+    na[4] = 0x60; // Solicited | Override
+    na[8..24].copy_from_slice(&target.0);
+    na[24] = 2; // Target Link-Layer Address option
+    na[25] = 1; // Length in units of 8 bytes
+    na[26..32].copy_from_slice(&my_mac);
+
+    let csum = icmpv6_checksum(&target.0, &source_ip, na);
+    na[2..4].copy_from_slice(&csum.to_be_bytes());
+    Some(total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routing::{parse_ipv4, parse_ipv4_cidr, parse_ipv6_cidr};
+
+    const MAC_A: MacAddr = MacAddr([0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
+    const MAC_B: MacAddr = MacAddr([0x02, 0x00, 0x00, 0x00, 0x00, 0x02]);
+
+    fn config_a() -> StackConfig {
+        StackConfig::new(
+            MAC_A,
+            parse_ipv4_cidr("10.0.0.1/24").unwrap(),
+            parse_ipv6_cidr("2001:db8::1/64").unwrap(),
+        )
+    }
+
+    fn config_b() -> StackConfig {
+        StackConfig::new(
+            MAC_B,
+            parse_ipv4_cidr("10.0.0.2/24").unwrap(),
+            parse_ipv6_cidr("2001:db8::2/64").unwrap(),
+        )
+    }
+
+    fn pump(a: &mut ManagementStack<'_>, b: &mut ManagementStack<'_>, now_ms: i64, tick: u64) {
+        for _ in 0..128 {
+            let mut progress = false;
+            progress |= a.poll(now_ms);
+            progress |= b.poll(now_ms);
+
+            let a_tx = a.pop_tx_frame();
+            if let Some(frame) = a_tx {
+                progress |= b.push_rx_frame(frame.as_slice(), tick);
+            }
+            let b_tx = b.pop_tx_frame();
+            if let Some(frame) = b_tx {
+                progress |= a.push_rx_frame(frame.as_slice(), tick);
+            }
+
+            if !progress && a_tx.is_none() && b_tx.is_none() {
+                break;
+            }
+        }
+    }
+
+    fn pump_steps(
+        a: &mut ManagementStack<'_>,
+        b: &mut ManagementStack<'_>,
+        start_ms: i64,
+        steps: usize,
+    ) {
+        let mut now = start_ms;
+        for _ in 0..steps {
+            pump(a, b, now, now as u64);
+            now += 10;
+        }
+    }
+
+    #[test]
+    fn link_local_derivation() {
+        let addr = link_local_from_mac(MAC_A);
+        assert_eq!(addr.0[0..2], [0xfe, 0x80]);
+        assert_eq!(addr.0[8..16], [0x00, 0x00, 0x00, 0xff, 0xfe, 0x00, 0x00, 0x01]);
+    }
+
+    #[test]
+    fn ipv4_arp_and_ping_round_trip() {
+        let mut storage_a = StackStorage::new();
+        let mut storage_b = StackStorage::new();
+        let mut a = ManagementStack::new(&mut storage_a, config_a());
+        let mut b = ManagementStack::new(&mut storage_b, config_b());
+
+        a.send_ping_ipv4([10, 0, 0, 2], 0x1234, 7, 100)
+            .unwrap();
+
+        let mut reply = None;
+        for step in 0..200 {
+            let now = 100 + step * 10;
+            pump(&mut a, &mut b, now, now as u64);
+            if let Some(r) = a.poll_ping_reply(now) {
+                reply = Some(r);
+                break;
+            }
+        }
+        let reply = reply.expect("expected ping reply");
+        assert!(!reply.is_ipv6);
+        assert_eq!(reply.src_v4, [10, 0, 0, 2]);
+        assert_eq!(reply.ident, 0x1234);
+        assert_eq!(reply.seq, 7);
+
+        assert_eq!(
+            a.neighbors().lookup_arp(Ipv4Addr([10, 0, 0, 2])),
+            Some(MAC_B)
+        );
+        assert_eq!(
+            b.neighbors().lookup_arp(Ipv4Addr([10, 0, 0, 1])),
+            Some(MAC_A)
+        );
+    }
+
+    #[test]
+    fn ipv6_ndp_and_ping_round_trip() {
+        let mut storage_a = StackStorage::new();
+        let mut storage_b = StackStorage::new();
+        let mut a = ManagementStack::new(&mut storage_a, config_a());
+        let mut b = ManagementStack::new(&mut storage_b, config_b());
+
+        let dst = Ipv6Addr([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+        a.send_ping_ipv6(dst.0, 0x2222, 3, 1000).unwrap();
+
+        let mut reply = None;
+        for step in 0..200 {
+            let now = 1000 + step * 10;
+            pump(&mut a, &mut b, now, now as u64);
+            if let Some(r) = a.poll_ping_reply(now) {
+                reply = Some(r);
+                break;
+            }
+        }
+        let reply = reply.expect("expected IPv6 ping reply");
+        assert!(reply.is_ipv6);
+        assert_eq!(reply.src_v6, dst.0);
+        assert_eq!(reply.ident, 0x2222);
+        assert_eq!(reply.seq, 3);
+
+        assert_eq!(a.neighbors().lookup_ndp(dst), Some(MAC_B));
+        let src = parse_ipv6_cidr("2001:db8::1/64").unwrap().addr;
+        assert_eq!(b.neighbors().lookup_ndp(src), Some(MAC_A));
+    }
+
+    #[test]
+    fn ipv6_link_local_ping_via_proxy() {
+        let mut storage_a = StackStorage::new();
+        let mut storage_b = StackStorage::new();
+        let mut a = ManagementStack::new(&mut storage_a, config_a());
+        let mut b = ManagementStack::new(&mut storage_b, config_b());
+        let dst = b.link_local_ipv6();
+        assert_eq!(a.neighbors().lookup_ndp(dst), None);
+
+        a.send_ping_ipv6(dst.0, 0x3333, 1, 2000).unwrap();
+        let mut reply = None;
+        for step in 0..200 {
+            let now = 2000 + step * 10;
+            pump(&mut a, &mut b, now, now as u64);
+            if let Some(r) = a.poll_ping_reply(now) {
+                reply = Some(r);
+                break;
+            }
+        }
+        let reply = reply.expect("expected link-local ping reply");
+        assert!(reply.is_ipv6);
+        assert_eq!(reply.src_v6, dst.0);
+        assert_eq!(a.neighbors().lookup_ndp(dst), Some(MAC_B));
+    }
+
+    #[test]
+    fn tcp_ssh_listener_ipv6_connection() {
+        let mut storage_a = StackStorage::new();
+        let mut storage_b = StackStorage::new();
+        let mut a = ManagementStack::new(&mut storage_a, config_a());
+        let mut b = ManagementStack::new(&mut storage_b, config_b());
+        let dst = Ipv6Addr([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+        a.ssh_connect_v6(dst.0, SSH_PORT, 40001).unwrap();
+        let mut connected = false;
+        for step in 0..300 {
+            let now = 5000 + step * 10;
+            pump(&mut a, &mut b, now, now as u64);
+            if a.ssh_is_connected() && b.ssh_is_connected() {
+                connected = true;
+                break;
+            }
+        }
+        assert!(connected, "IPv6 TCP handshake did not complete");
+        let msg = b"v6 ssh";
+        assert_eq!(a.ssh_send(msg), msg.len());
+        let mut got = [0u8; 16];
+        let mut n = 0usize;
+        for step in 0..50 {
+            let now = 10000 + step * 10;
+            pump(&mut a, &mut b, now, now as u64);
+            n = b.ssh_recv(&mut got);
+            if n == msg.len() {
+                break;
+            }
+        }
+        assert_eq!(&got[..n], msg);
+    }
+
+    #[test]
+    fn tcp_ssh_listener_connection_and_bidirectional_data() {
+        let mut storage_a = StackStorage::new();
+        let mut storage_b = StackStorage::new();
+        let mut a = ManagementStack::new(&mut storage_a, config_a());
+        let mut b = ManagementStack::new(&mut storage_b, config_b());
+
+        a.ssh_connect_v4([10, 0, 0, 2], SSH_PORT, 40000).unwrap();
+
+        let mut connected = false;
+        for step in 0..300 {
+            let now = 3000 + step * 10;
+            pump(&mut a, &mut b, now, now as u64);
+            if a.ssh_is_connected() && b.ssh_is_connected() {
+                connected = true;
+                break;
+            }
+        }
+        assert!(connected, "TCP handshake did not complete");
+
+        let request = b"hello ssh server";
+        assert_eq!(a.ssh_send(request), request.len());
+        let mut got = [0u8; 64];
+        let mut n = 0usize;
+        for step in 0..50 {
+            let now = 10000 + step * 10;
+            pump(&mut a, &mut b, now, now as u64);
+            n = b.ssh_recv(&mut got);
+            if n == request.len() {
+                break;
+            }
+        }
+        assert_eq!(&got[..n], request);
+
+        let response = b"hello ssh client, ack";
+        assert_eq!(b.ssh_send(response), response.len());
+        let mut got2 = [0u8; 64];
+        let mut n2 = 0usize;
+        for step in 0..50 {
+            let now = 20000 + step * 10;
+            pump(&mut a, &mut b, now, now as u64);
+            n2 = a.ssh_recv(&mut got2);
+            if n2 == response.len() {
+                break;
+            }
+        }
+        assert_eq!(&got2[..n2], response);
+
+        a.ssh_close();
+        pump_steps(&mut a, &mut b, 30000, 30);
+        b.ssh_close();
+        pump_steps(&mut a, &mut b, 30300, 100);
+        // The closed client socket should automatically return to listening.
+        // Sending a fresh connection from B proves both listeners are active.
+        b.ssh_connect_v4([10, 0, 0, 1], SSH_PORT, 41000).unwrap();
+        let mut reconnected = false;
+        for step in 0..300 {
+            let now = 40000 + step * 10;
+            pump(&mut a, &mut b, now, now as u64);
+            if a.ssh_is_connected() && b.ssh_is_connected() {
+                reconnected = true;
+                break;
+            }
+        }
+        assert!(reconnected, "auto re-listen after close did not work");
+
+        // Basic route table accessor smoke test.
+        let _ = a.routing();
+        let _ = b.neighbors();
+        let _ = parse_ipv4("127.0.0.1").unwrap();
+    }
+}

@@ -1,0 +1,1490 @@
+//! Kernel router control-plane integration: shared router state, management
+//! TCP/IP stack, SSH-2.0 server session support, RouterShell backend, and
+//! kernel self-tests.
+
+use core::arch::global_asm;
+use core::cell::UnsafeCell;
+use core::fmt;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use l2rt_core::bridge::FdbEntry;
+use l2rt_core::etherip::EtherIpTunnelConfig;
+use l2rt_core::netstack::{
+    ManagementStack, SSH_PORT, StackConfig, StackStorage,
+};
+use l2rt_core::pipeline::{
+    PacketWork, RouterConfig, SharedRouterState, TxPacket, WorkerContext, WorkerStats,
+    MAX_TX_BATCH,
+};
+use l2rt_core::routing::{
+    ArpEntry, Ipv4Addr, Ipv4Cidr, Ipv6Cidr, NdpEntry, RouteV4, RouteV6,
+};
+use l2rt_core::shell::{
+    InterfaceInfo, RouterControl, RouterShell, ShellAction, ShellOutput, SystemStatus,
+};
+use l2rt_core::ssh::{SshServerConfig, SshServerSession};
+use l2rt_core::{
+    Ipv6Addr, MacAddr, PacketBuf, PortId, RouterError,
+};
+
+use crate::acpi::MAX_CPUS;
+use crate::rng::rdtsc;
+use crate::serial_println;
+use crate::smp;
+use crate::ssh_client::SshTestClient;
+use crate::virtio_net;
+
+pub const LAN_PORT: PortId = PortId(0);
+pub const TUNNEL_PORT: PortId = PortId(1);
+pub const TUNNEL_MTU: usize = 1280;
+pub const MAX_MSS: u16 = 1360;
+
+const LOCAL_MAC: MacAddr = MacAddr::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
+const PEER_MAC: MacAddr = MacAddr::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x02]);
+const LOCAL_IPV4: Ipv4Cidr = Ipv4Cidr::new(Ipv4Addr::new(10, 0, 0, 1), 24);
+const PEER_IPV4: Ipv4Cidr = Ipv4Cidr::new(Ipv4Addr::new(10, 0, 0, 2), 24);
+const LOCAL_IPV6: Ipv6Addr = Ipv6Addr::from_segments([0x2001, 0x0db8, 0, 0, 0, 0, 0, 1]);
+const PEER_IPV6: Ipv6Addr = Ipv6Addr::from_segments([0x2001, 0x0db8, 0, 0, 0, 0, 0, 2]);
+const LOCAL_IPV6_CIDR: Ipv6Cidr = Ipv6Cidr::new(LOCAL_IPV6, 64);
+const PEER_IPV6_CIDR: Ipv6Cidr = Ipv6Cidr::new(PEER_IPV6, 64);
+
+const ROUTER_CONFIG: RouterConfig = RouterConfig {
+    max_mss: MAX_MSS,
+    tunnel_mtu: TUNNEL_MTU,
+    fdb_aging_ticks: 300_000,
+    reassembly_timeout_ticks: 1000,
+};
+
+const BENCH_BATCH: usize = 4;
+
+fn tunnel_config() -> EtherIpTunnelConfig {
+    EtherIpTunnelConfig::new(LOCAL_IPV6, PEER_IPV6, LOCAL_MAC, PEER_MAC)
+}
+
+fn router_tick() -> u64 {
+    rdtsc() / 1_000_000
+}
+
+fn now_ms() -> i64 {
+    (rdtsc() / 1_000_000) as i64
+}
+
+// ---------------------------------------------------------------------------
+// Static storage for large stacks and SSH sessions
+// ---------------------------------------------------------------------------
+
+struct MgmtSlot {
+    storage: UnsafeCell<StackStorage<'static>>,
+    stack: UnsafeCell<Option<ManagementStack<'static>>>,
+    initialized: AtomicBool,
+}
+
+unsafe impl Sync for MgmtSlot {}
+
+impl MgmtSlot {
+    const fn new() -> Self {
+        Self {
+            storage: UnsafeCell::new(StackStorage::new()),
+            stack: UnsafeCell::new(None),
+            initialized: AtomicBool::new(false),
+        }
+    }
+
+    fn init(&'static self, config: StackConfig) {
+        if self.initialized.load(Ordering::Acquire) {
+            return;
+        }
+        let storage = unsafe { &mut *self.storage.get() };
+        let stack = ManagementStack::new(storage, config);
+        unsafe {
+            *self.stack.get() = Some(stack);
+        }
+        self.initialized.store(true, Ordering::Release);
+    }
+
+    fn with<R>(&self, f: impl FnOnce(&mut ManagementStack<'static>) -> R) -> Option<R> {
+        if !self.initialized.load(Ordering::Acquire) {
+            return None;
+        }
+        let slot = unsafe { &mut *self.stack.get() };
+        slot.as_mut().map(f)
+    }
+
+    fn is_ready(&self) -> bool {
+        self.initialized.load(Ordering::Acquire)
+    }
+}
+
+struct SshSlot {
+    session: UnsafeCell<Option<SshServerSession>>,
+}
+
+unsafe impl Sync for SshSlot {}
+
+impl SshSlot {
+    const fn new() -> Self {
+        Self {
+            session: UnsafeCell::new(None),
+        }
+    }
+
+    fn install(&self, config: SshServerConfig) -> bool {
+        match SshServerSession::new(config) {
+            Ok(session) => {
+                unsafe {
+                    *self.session.get() = Some(session);
+                }
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn clear(&self) {
+        unsafe {
+            *self.session.get() = None;
+        }
+    }
+
+    fn with<R>(&self, f: impl FnOnce(&mut SshServerSession) -> R) -> Option<R> {
+        let slot = unsafe { &mut *self.session.get() };
+        slot.as_mut().map(f)
+    }
+}
+
+static MGMT_TEST_A: MgmtSlot = MgmtSlot::new();
+static MGMT_TEST_B: MgmtSlot = MgmtSlot::new();
+static SSH_TEST_SLOT: SshSlot = SshSlot::new();
+static SHARED_TEST: SharedRouterState = SharedRouterState::new(ROUTER_CONFIG);
+
+#[cfg(feature = "interactive")]
+static MGMT_LIVE: MgmtSlot = MgmtSlot::new();
+#[cfg(feature = "interactive")]
+static SSH_LIVE_SLOT: SshSlot = SshSlot::new();
+#[cfg(feature = "interactive")]
+static SHARED_LIVE: SharedRouterState = SharedRouterState::new(ROUTER_CONFIG);
+
+// ---------------------------------------------------------------------------
+// Dedicated static stack for self-tests and the interactive loop
+// ---------------------------------------------------------------------------
+
+const ROUTER_STACK_SIZE: usize = 512 * 1024;
+
+#[repr(C, align(16))]
+struct RouterStack([u8; ROUTER_STACK_SIZE]);
+
+static ROUTER_STACK: RouterStack = RouterStack([0u8; ROUTER_STACK_SIZE]);
+
+unsafe extern "C" {
+    fn l2rt_router_call_on_stack(stack_top: usize, function: usize, argument: usize) -> u64;
+}
+
+global_asm!(
+    r#"
+.globl l2rt_router_call_on_stack
+l2rt_router_call_on_stack:
+    mov [rcx - 16], rsp
+    mov r10, rdx
+    lea rsp, [rcx - 48]
+    mov rcx, r8
+    call r10
+    mov r11, [rsp + 32]
+    mov rsp, r11
+    ret
+"#
+);
+
+fn router_stack_top() -> usize {
+    let base = core::ptr::addr_of!(ROUTER_STACK) as usize;
+    (base + ROUTER_STACK_SIZE) & !0xF
+}
+
+// ---------------------------------------------------------------------------
+// KernelRouterControl
+// ---------------------------------------------------------------------------
+
+pub struct KernelRouterControl {
+    slot: &'static MgmtSlot,
+    peer: Option<&'static MgmtSlot>,
+    shared: &'static SharedRouterState,
+    tunnel: EtherIpTunnelConfig,
+    ssh_connected: bool,
+    ssh_authenticated: bool,
+    clock_ms: i64,
+    stats: [WorkerStats; MAX_CPUS],
+    stats_count: usize,
+}
+
+impl KernelRouterControl {
+    fn new(
+        slot: &'static MgmtSlot,
+        peer: Option<&'static MgmtSlot>,
+        shared: &'static SharedRouterState,
+        tunnel: EtherIpTunnelConfig,
+    ) -> Self {
+        Self {
+            slot,
+            peer,
+            shared,
+            tunnel,
+            ssh_connected: false,
+            ssh_authenticated: false,
+            clock_ms: now_ms(),
+            stats: [WorkerStats::default(); MAX_CPUS],
+            stats_count: 0,
+        }
+    }
+
+    fn set_ssh_status(&mut self, connected: bool, authenticated: bool) {
+        self.ssh_connected = connected;
+        self.ssh_authenticated = authenticated;
+    }
+
+    fn ping_v4_impl(&mut self, dst: Ipv4Addr, count: u16, out: &mut dyn fmt::Write) {
+        let _ = writeln!(out, "PING {} count={}", dst, count);
+        let slot = self.slot;
+        let peer = self.peer;
+        let mut clock = self.clock_ms.max(now_ms());
+        let ident = 0x4c32u16;
+        let mut received = 0u16;
+
+        slot.with(|stack| {
+            for seq in 0..count {
+                let start = clock;
+                clock += 100;
+                if stack.send_ping_ipv4(dst.0, ident, seq, start).is_err() {
+                    let _ = writeln!(out, "ping: send failed for icmp_seq {}", seq);
+                    continue;
+                }
+                let mut reply = None;
+                if let Some(peer_slot) = peer {
+                    for _ in 0..300 {
+                        let now = clock;
+                        clock += 10;
+                        let _ = pump_with_peer(stack, peer_slot, now, router_tick());
+                        if let Some(r) = stack.poll_ping_reply(now) {
+                            reply = Some(r);
+                            break;
+                        }
+                    }
+                } else {
+                    for _ in 0..4 {
+                        let _ = stack.poll(clock);
+                        clock += 10;
+                    }
+                    reply = stack.poll_ping_reply(clock);
+                }
+                if let Some(r) = reply {
+                    received += 1;
+                    let src = Ipv4Addr(r.src_v4);
+                    let _ = writeln!(
+                        out,
+                        "18 bytes from {}: icmp_seq={} ttl=64 time={} ms",
+                        src, r.seq, r.rtt_ms
+                    );
+                } else {
+                    let _ = writeln!(out, "Request timeout for icmp_seq {}", seq);
+                }
+            }
+        });
+        self.clock_ms = clock;
+        let _ = writeln!(
+            out,
+            "{} packets transmitted, {} received",
+            count, received
+        );
+    }
+
+    fn ping_v6_impl(&mut self, dst: Ipv6Addr, count: u16, out: &mut dyn fmt::Write) {
+        let _ = writeln!(out, "PING6 {} count={}", dst, count);
+        let slot = self.slot;
+        let peer = self.peer;
+        let mut clock = self.clock_ms.max(now_ms());
+        let ident = 0x4c32u16;
+        let mut received = 0u16;
+
+        slot.with(|stack| {
+            for seq in 0..count {
+                let start = clock;
+                clock += 100;
+                if stack.send_ping_ipv6(dst.0, ident, seq, start).is_err() {
+                    let _ = writeln!(out, "ping6: send failed for icmp_seq {}", seq);
+                    continue;
+                }
+                let mut reply = None;
+                if let Some(peer_slot) = peer {
+                    for _ in 0..300 {
+                        let now = clock;
+                        clock += 10;
+                        let _ = pump_with_peer(stack, peer_slot, now, router_tick());
+                        if let Some(r) = stack.poll_ping_reply(now) {
+                            reply = Some(r);
+                            break;
+                        }
+                    }
+                } else {
+                    for _ in 0..4 {
+                        let _ = stack.poll(clock);
+                        clock += 10;
+                    }
+                    reply = stack.poll_ping_reply(clock);
+                }
+                if let Some(r) = reply {
+                    received += 1;
+                    let src = Ipv6Addr(r.src_v6);
+                    let _ = writeln!(
+                        out,
+                        "18 bytes from {}: icmp_seq={} ttl=64 time={} ms",
+                        src, r.seq, r.rtt_ms
+                    );
+                } else {
+                    let _ = writeln!(out, "Request timeout for icmp_seq {}", seq);
+                }
+            }
+        });
+        self.clock_ms = clock;
+        let _ = writeln!(
+            out,
+            "{} packets transmitted, {} received",
+            count, received
+        );
+    }
+}
+
+impl RouterControl for KernelRouterControl {
+    fn status(&self) -> SystemStatus {
+        SystemStatus {
+            online_cores: smp::online_core_mask().count_ones() as usize,
+            uptime_ticks: rdtsc(),
+            nic_count: virtio_net::nic_count(),
+            ssh_connected: self.ssh_connected,
+            ssh_authenticated: self.ssh_authenticated,
+        }
+    }
+
+    fn interfaces(&self, out: &mut [InterfaceInfo]) -> usize {
+        let nic_mac = virtio_net::nic_info(0)
+            .map(|nic| nic.mac)
+            .unwrap_or(LOCAL_MAC);
+        let addresses = self
+            .slot
+            .with(|stack| (stack.ipv4_addr(), stack.ipv6_addr()))
+            .unwrap_or((LOCAL_IPV4.addr, LOCAL_IPV6));
+        let mut count = 0usize;
+        if count < out.len() {
+            out[count] = InterfaceInfo {
+                port: LAN_PORT,
+                is_tunnel: false,
+                mac: nic_mac,
+                ipv4: Some(Ipv4Cidr::new(addresses.0, LOCAL_IPV4.prefix_len)),
+                ipv6: Some(Ipv6Cidr::new(addresses.1, LOCAL_IPV6_CIDR.prefix_len)),
+            };
+            count += 1;
+        }
+        if count < out.len() {
+            out[count] = InterfaceInfo {
+                port: TUNNEL_PORT,
+                is_tunnel: true,
+                mac: self.tunnel.local_mac,
+                ipv4: None,
+                ipv6: Some(Ipv6Cidr::new(self.tunnel.local_ipv6, 64)),
+            };
+            count += 1;
+        }
+        count
+    }
+
+    fn fdb_snapshot(&self, out: &mut [FdbEntry]) -> usize {
+        let bridge = self.shared.bridge.lock();
+        bridge.snapshot_fdb(out, router_tick())
+    }
+
+    fn arp_snapshot(&self, out: &mut [ArpEntry]) -> usize {
+        let Some(entries) = self.slot.with(|stack| stack.neighbors().snapshot_arp()) else {
+            return 0;
+        };
+        let mut count = 0usize;
+        for entry in entries {
+            if entry.valid && count < out.len() {
+                out[count] = entry;
+                count += 1;
+            }
+        }
+        count
+    }
+
+    fn ndp_snapshot(&self, out: &mut [NdpEntry]) -> usize {
+        let Some(entries) = self.slot.with(|stack| stack.neighbors().snapshot_ndp()) else {
+            return 0;
+        };
+        let mut count = 0usize;
+        for entry in entries {
+            if entry.valid && count < out.len() {
+                out[count] = entry;
+                count += 1;
+            }
+        }
+        count
+    }
+
+    fn routes_v4_snapshot(&self, out: &mut [RouteV4]) -> usize {
+        let Some(entries) = self.slot.with(|stack| stack.routing().snapshot_v4()) else {
+            return 0;
+        };
+        let mut count = 0usize;
+        for route in entries {
+            if route.valid && count < out.len() {
+                out[count] = route;
+                count += 1;
+            }
+        }
+        count
+    }
+
+    fn routes_v6_snapshot(&self, out: &mut [RouteV6]) -> usize {
+        let Some(entries) = self.slot.with(|stack| stack.routing().snapshot_v6()) else {
+            return 0;
+        };
+        let mut count = 0usize;
+        for route in entries {
+            if route.valid && count < out.len() {
+                out[count] = route;
+                count += 1;
+            }
+        }
+        count
+    }
+
+    fn add_route_v4(
+        &mut self,
+        dest: Ipv4Cidr,
+        next_hop: Option<Ipv4Addr>,
+        port: PortId,
+        metric: u16,
+    ) -> Result<(), RouterError> {
+        match self
+            .slot
+            .with(|stack| stack.routing_mut().add_v4(dest, next_hop, port, metric))
+        {
+            Some(result) => result,
+            None => Err(RouterError::BufferFull),
+        }
+    }
+
+    fn del_route_v4(&mut self, dest: Ipv4Cidr) -> bool {
+        self.slot
+            .with(|stack| stack.routing_mut().del_v4(dest))
+            .unwrap_or(false)
+    }
+
+    fn add_route_v6(
+        &mut self,
+        dest: Ipv6Cidr,
+        next_hop: Option<Ipv6Addr>,
+        port: PortId,
+        metric: u16,
+    ) -> Result<(), RouterError> {
+        match self
+            .slot
+            .with(|stack| stack.routing_mut().add_v6(dest, next_hop, port, metric))
+        {
+            Some(result) => result,
+            None => Err(RouterError::BufferFull),
+        }
+    }
+
+    fn del_route_v6(&mut self, dest: Ipv6Cidr) -> bool {
+        self.slot
+            .with(|stack| stack.routing_mut().del_v6(dest))
+            .unwrap_or(false)
+    }
+
+    fn tunnel_config(&self) -> Option<(PortId, EtherIpTunnelConfig, usize, u16)> {
+        Some((
+            TUNNEL_PORT,
+            self.tunnel,
+            TUNNEL_MTU,
+            MAX_MSS,
+        ))
+    }
+
+    fn worker_stats(&self, out: &mut [WorkerStats]) -> usize {
+        let count = self.stats_count.min(out.len());
+        out[..count].copy_from_slice(&self.stats[..count]);
+        count
+    }
+
+    fn ping_v4(&mut self, dst: Ipv4Addr, count: u16, out: &mut dyn fmt::Write) {
+        self.ping_v4_impl(dst, count, out);
+    }
+
+    fn ping_v6(&mut self, dst: Ipv6Addr, count: u16, out: &mut dyn fmt::Write) {
+        self.ping_v6_impl(dst, count, out);
+    }
+
+    fn run_bench(&mut self, packets: usize, out: &mut dyn fmt::Write) {
+        let mut mask = smp::online_core_mask();
+        if mask == 0 {
+            mask = 1;
+        }
+        let online_cores = mask.count_ones() as usize;
+        let frame = build_bench_frame();
+        let start = rdtsc();
+        let mut total_packets = 0u64;
+        let mut total_tx = 0u64;
+        self.stats_count = 0;
+        let per_core = packets / online_cores;
+        let remainder = packets % online_cores;
+        let mut online_seen = 0usize;
+        for core_index in 0..MAX_CPUS {
+            if (mask & (1u32 << core_index)) == 0 {
+                continue;
+            }
+            let mut count = per_core;
+            if online_seen < remainder {
+                count += 1;
+            }
+            online_seen += 1;
+            let stats = run_bench_worker(self.shared, count, &frame);
+            if self.stats_count < self.stats.len() {
+                self.stats[self.stats_count] = stats;
+                self.stats_count += 1;
+            }
+            total_packets += count as u64;
+            total_tx += stats.tx_packets;
+        }
+        let cycles = rdtsc().wrapping_sub(start);
+        let _ = writeln!(
+            out,
+            "BENCH: packets={} tx={} cores={} cycles={}",
+            total_packets, total_tx, online_cores, cycles
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pair pumping and benchmark helpers
+// ---------------------------------------------------------------------------
+
+fn pump_pair(
+    a: &mut ManagementStack<'static>,
+    b: &mut ManagementStack<'static>,
+    now_ms: i64,
+    tick: u64,
+) -> bool {
+    let mut progress = false;
+    for _ in 0..128 {
+        let mut changed = false;
+        changed |= a.poll(now_ms);
+        changed |= b.poll(now_ms);
+        if let Some(frame) = a.pop_tx_frame() {
+            changed |= b.push_rx_frame(frame.as_slice(), tick);
+        }
+        if let Some(frame) = b.pop_tx_frame() {
+            changed |= a.push_rx_frame(frame.as_slice(), tick);
+        }
+        progress |= changed;
+        if !changed {
+            break;
+        }
+    }
+    progress
+}
+
+fn pump_with_peer(
+    stack: &mut ManagementStack<'static>,
+    peer_slot: &MgmtSlot,
+    now_ms: i64,
+    tick: u64,
+) -> bool {
+    peer_slot
+        .with(|peer| pump_pair(stack, peer, now_ms, tick))
+        .unwrap_or(false)
+}
+
+fn pump_pair_slots(
+    slot_a: &'static MgmtSlot,
+    slot_b: &'static MgmtSlot,
+    now_ms: i64,
+    tick: u64,
+) -> bool {
+    slot_a
+        .with(|a| {
+            slot_b
+                .with(|b| pump_pair(a, b, now_ms, tick))
+                .unwrap_or(false)
+        })
+        .unwrap_or(false)
+}
+
+fn build_bench_frame() -> [u8; 60] {
+    let mut frame = [0u8; 60];
+    frame[0..6].copy_from_slice(&MacAddr::BROADCAST.0);
+    frame[6..12].copy_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0xaa]);
+    frame[12..14].copy_from_slice(&0x0806u16.to_be_bytes());
+    for (i, byte) in frame[14..].iter_mut().enumerate() {
+        *byte = (i as u8).wrapping_mul(5).wrapping_add(1);
+    }
+    frame
+}
+
+fn run_bench_worker(
+    shared: &SharedRouterState,
+    packets: usize,
+    frame: &[u8; 60],
+) -> WorkerStats {
+    let mut ctx = WorkerContext::new(0, shared.config.reassembly_timeout_ticks);
+    let tick = router_tick();
+    let mut remaining = packets;
+    while remaining > 0 {
+        let batch = remaining.min(BENCH_BATCH);
+        let mut works = [PacketWork {
+            ingress_port: LAN_PORT,
+            packet: PacketBuf::new(),
+            tick,
+        }; BENCH_BATCH];
+        for work in works.iter_mut().take(batch) {
+            work.ingress_port = LAN_PORT;
+            work.tick = tick;
+            work.packet = PacketBuf::from_slice(frame).unwrap_or_else(|_| PacketBuf::new());
+        }
+        let mut tx_out = [TxPacket::default(); MAX_TX_BATCH];
+        let _ = ctx.process_batch(shared, &works[..batch], &mut tx_out);
+        remaining -= batch;
+    }
+    ctx.stats
+}
+
+fn configure_router(shared: &SharedRouterState, tunnel: EtherIpTunnelConfig) -> bool {
+    shared.add_lan_port(LAN_PORT).is_ok() && shared.add_tunnel_port(TUNNEL_PORT, tunnel).is_ok()
+}
+
+// ---------------------------------------------------------------------------
+// Self-tests
+// ---------------------------------------------------------------------------
+
+fn run_control_plane_selftest() -> bool {
+    MGMT_TEST_A.init(StackConfig::new(LOCAL_MAC, LOCAL_IPV4, LOCAL_IPV6_CIDR));
+    MGMT_TEST_B.init(StackConfig::new(PEER_MAC, PEER_IPV4, PEER_IPV6_CIDR));
+    let tunnel = tunnel_config();
+    if !configure_router(&SHARED_TEST, tunnel) {
+        return false;
+    }
+    if !MGMT_TEST_A.is_ready() || !MGMT_TEST_B.is_ready() {
+        return false;
+    }
+
+    let mut control = KernelRouterControl::new(
+        &MGMT_TEST_A,
+        Some(&MGMT_TEST_B),
+        &SHARED_TEST,
+        tunnel,
+    );
+    let mut out = ShellOutput::new();
+
+    // IPv4 ping + ARP resolution.
+    control.ping_v4(PEER_IPV4.addr, 2, &mut out);
+    let ping4_ok = out.as_str().contains("bytes from") && out.as_str().contains("2 received");
+    out.clear();
+    control.ping_v6(PEER_IPV6, 2, &mut out);
+    let ping6_ok = out.as_str().contains("bytes from") && out.as_str().contains("2 received");
+
+    let arp_ok = MGMT_TEST_A
+        .with(|a| a.neighbors().lookup_arp(PEER_IPV4.addr) == Some(PEER_MAC))
+        .unwrap_or(false)
+        && MGMT_TEST_B
+            .with(|b| b.neighbors().lookup_arp(LOCAL_IPV4.addr) == Some(LOCAL_MAC))
+            .unwrap_or(false);
+    let ndp_ok = MGMT_TEST_A
+        .with(|a| a.neighbors().lookup_ndp(PEER_IPV6) == Some(PEER_MAC))
+        .unwrap_or(false)
+        && MGMT_TEST_B
+            .with(|b| b.neighbors().lookup_ndp(LOCAL_IPV6) == Some(LOCAL_MAC))
+            .unwrap_or(false);
+
+    // Longest-prefix-match IPv4/IPv6 routing through the control interface.
+    let _ = control.add_route_v4(
+        Ipv4Cidr::new(Ipv4Addr::new(10, 0, 0, 0), 8),
+        None,
+        LAN_PORT,
+        10,
+    );
+    let _ = control.add_route_v4(
+        Ipv4Cidr::new(Ipv4Addr::new(10, 1, 0, 0), 16),
+        Some(PEER_IPV4.addr),
+        TUNNEL_PORT,
+        5,
+    );
+    let _ = control.add_route_v4(
+        Ipv4Cidr::new(Ipv4Addr::new(10, 1, 2, 0), 24),
+        Some(PEER_IPV4.addr),
+        TUNNEL_PORT,
+        1,
+    );
+    let lpm4_ok = MGMT_TEST_A
+        .with(|stack| {
+            let specific = stack
+                .routing()
+                .lookup_v4(Ipv4Addr::new(10, 1, 2, 99));
+            let coarse = stack.routing().lookup_v4(Ipv4Addr::new(10, 9, 9, 9));
+            matches!(specific, Some(route) if route.dest.prefix_len == 24)
+                && matches!(coarse, Some(route) if route.dest.prefix_len == 8)
+        })
+        .unwrap_or(false);
+
+    let _ = control.add_route_v6(
+        Ipv6Cidr::new(
+            Ipv6Addr::from_segments([0x2001, 0x0db8, 0, 0, 0, 0, 0, 0]),
+            32,
+        ),
+        None,
+        LAN_PORT,
+        10,
+    );
+    let _ = control.add_route_v6(
+        Ipv6Cidr::new(
+            Ipv6Addr::from_segments([0x2001, 0x0db8, 1, 0, 0, 0, 0, 0]),
+            48,
+        ),
+        Some(PEER_IPV6),
+        TUNNEL_PORT,
+        5,
+    );
+    let _ = control.add_route_v6(
+        Ipv6Cidr::new(
+            Ipv6Addr::from_segments([0x2001, 0x0db8, 1, 2, 0, 0, 0, 0]),
+            64,
+        ),
+        Some(PEER_IPV6),
+        TUNNEL_PORT,
+        1,
+    );
+    let lpm6_ok = MGMT_TEST_A
+        .with(|stack| {
+            let specific = stack.routing().lookup_v6(Ipv6Addr::from_segments([
+                0x2001, 0x0db8, 1, 2, 0, 0, 0, 5,
+            ]));
+            let coarse = stack.routing().lookup_v6(Ipv6Addr::from_segments([
+                0x2001, 0x0db8, 9, 0, 0, 0, 0, 1,
+            ]));
+            matches!(specific, Some(route) if route.dest.prefix_len == 64)
+                && matches!(coarse, Some(route) if route.dest.prefix_len == 32)
+        })
+        .unwrap_or(false);
+
+    // Control-plane TCP over IPv4.
+    let mut sim_clock = now_ms().max(1_000_000);
+    let tcp4_connect = MGMT_TEST_A
+        .with(|a| a.ssh_connect_v4(PEER_IPV4.addr.0, SSH_PORT, 40001).is_ok())
+        .unwrap_or(false);
+    let mut connected4 = false;
+    if tcp4_connect {
+        for _ in 0..300 {
+            let now = sim_clock;
+            sim_clock += 10;
+            pump_pair_slots(&MGMT_TEST_A, &MGMT_TEST_B, now, now as u64);
+            let established = MGMT_TEST_A
+                .with(|a| a.ssh_is_connected())
+                .unwrap_or(false)
+                && MGMT_TEST_B
+                    .with(|b| b.ssh_is_connected())
+                    .unwrap_or(false);
+            if established {
+                connected4 = true;
+                break;
+            }
+        }
+    }
+    let mut tcp4_ok = false;
+    if connected4 {
+        let message = b"l2rt-control-v4";
+        let sent = MGMT_TEST_A
+            .with(|a| a.ssh_send(message))
+            .unwrap_or(0)
+            == message.len();
+        let mut got = [0u8; 32];
+        let mut got_len = 0usize;
+        for _ in 0..100 {
+            let now = sim_clock;
+            sim_clock += 10;
+            pump_pair_slots(&MGMT_TEST_A, &MGMT_TEST_B, now, now as u64);
+            got_len = MGMT_TEST_B
+                .with(|b| b.ssh_recv(&mut got))
+                .unwrap_or(0);
+            if got_len == message.len() {
+                break;
+            }
+        }
+        tcp4_ok = sent && got_len == message.len() && &got[..got_len] == message;
+        MGMT_TEST_A.with(|a| a.ssh_close());
+        for _ in 0..30 {
+            let now = sim_clock;
+            sim_clock += 10;
+            pump_pair_slots(&MGMT_TEST_A, &MGMT_TEST_B, now, now as u64);
+        }
+        MGMT_TEST_B.with(|b| b.ssh_close());
+        for _ in 0..120 {
+            let now = sim_clock;
+            sim_clock += 10;
+            pump_pair_slots(&MGMT_TEST_A, &MGMT_TEST_B, now, now as u64);
+        }
+    }
+
+    // Control-plane TCP over IPv6 (in the reverse direction).
+    let tcp6_connect = MGMT_TEST_B
+        .with(|b| b.ssh_connect_v6(LOCAL_IPV6.0, SSH_PORT, 40002).is_ok())
+        .unwrap_or(false);
+    let mut connected6 = false;
+    if tcp6_connect {
+        for _ in 0..300 {
+            let now = sim_clock;
+            sim_clock += 10;
+            pump_pair_slots(&MGMT_TEST_A, &MGMT_TEST_B, now, now as u64);
+            let established = MGMT_TEST_A
+                .with(|a| a.ssh_is_connected())
+                .unwrap_or(false)
+                && MGMT_TEST_B
+                    .with(|b| b.ssh_is_connected())
+                    .unwrap_or(false);
+            if established {
+                connected6 = true;
+                break;
+            }
+        }
+    }
+    let mut tcp6_ok = false;
+    if connected6 {
+        let message = b"l2rt-control-v6";
+        let sent = MGMT_TEST_B
+            .with(|b| b.ssh_send(message))
+            .unwrap_or(0)
+            == message.len();
+        let mut got = [0u8; 32];
+        let mut got_len = 0usize;
+        for _ in 0..100 {
+            let now = sim_clock;
+            sim_clock += 10;
+            pump_pair_slots(&MGMT_TEST_A, &MGMT_TEST_B, now, now as u64);
+            got_len = MGMT_TEST_A
+                .with(|a| a.ssh_recv(&mut got))
+                .unwrap_or(0);
+            if got_len == message.len() {
+                break;
+            }
+        }
+        tcp6_ok = sent && got_len == message.len() && &got[..got_len] == message;
+        MGMT_TEST_B.with(|b| b.ssh_close());
+        for _ in 0..30 {
+            let now = sim_clock;
+            sim_clock += 10;
+            pump_pair_slots(&MGMT_TEST_A, &MGMT_TEST_B, now, now as u64);
+        }
+        MGMT_TEST_A.with(|a| a.ssh_close());
+        for _ in 0..120 {
+            let now = sim_clock;
+            sim_clock += 10;
+            pump_pair_slots(&MGMT_TEST_A, &MGMT_TEST_B, now, now as u64);
+        }
+    }
+
+    let ok = ping4_ok
+        && ping6_ok
+        && arp_ok
+        && ndp_ok
+        && lpm4_ok
+        && lpm6_ok
+        && tcp4_ok
+        && tcp6_ok;
+    if !ok {
+        serial_println!(
+            "[selftest] control detail: ping4={} ping6={} arp={} ndp={} lpm4={} lpm6={} tcp4_connect={} tcp4={} tcp6_connect={} tcp6={}",
+            ping4_ok,
+            ping6_ok,
+            arp_ok,
+            ndp_ok,
+            lpm4_ok,
+            lpm6_ok,
+            connected4,
+            tcp4_ok,
+            connected6,
+            tcp6_ok
+        );
+    }
+    ok
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack.windows(needle.len()).any(|window| window == needle)
+}
+
+fn pump_ssh_pair(
+    client: &mut SshTestClient,
+    slot: &'static SshSlot,
+    c2s: &mut [u8],
+    s2c: &mut [u8],
+) -> bool {
+    loop {
+        let count = client.drain_out(c2s);
+        if count == 0 {
+            break;
+        }
+        let mut offset = 0usize;
+        while offset < count {
+            let result = slot.with(|server| server.step_rx(&c2s[offset..count]));
+            match result {
+                Some(Ok(0)) => return false,
+                Some(Ok(consumed)) => offset += consumed,
+                _ => return false,
+            }
+        }
+    }
+    loop {
+        let result = slot.with(|server| server.step_tx(s2c));
+        match result {
+            Some(Ok(0)) => break,
+            Some(Ok(count)) => {
+                client.feed(&s2c[..count]);
+                if client.failed() {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    !client.failed()
+}
+
+fn run_ssh_shell_command(
+    client: &mut SshTestClient,
+    slot: &'static SshSlot,
+    shell: &mut RouterShell,
+    control: &mut KernelRouterControl,
+    command: &[u8],
+    expected: &[&[u8]],
+    c2s: &mut [u8],
+    s2c: &mut [u8],
+) -> bool {
+    client.clear_received();
+    client.send_channel_data(command);
+    let mut shell_out = ShellOutput::new();
+
+    for _ in 0..400 {
+        if !pump_ssh_pair(client, slot, c2s, s2c) {
+            return false;
+        }
+
+        let mut write_failed = false;
+        let mut input_buf = [0u8; 256];
+        slot.with(|server| {
+            loop {
+                let n = match server.read_shell_input(&mut input_buf) {
+                    Ok(n) => n,
+                    Err(_) => {
+                        write_failed = true;
+                        break;
+                    }
+                };
+                if n == 0 {
+                    break;
+                }
+                let _ = shell.feed_bytes(&input_buf[..n], control, &mut shell_out);
+                if !shell_out.is_empty() {
+                    let bytes = shell_out.as_bytes();
+                    match server.write_shell_output(bytes) {
+                        Ok(written) if written == bytes.len() => {}
+                        _ => write_failed = true,
+                    }
+                    shell_out.clear();
+                }
+            }
+        });
+        if write_failed {
+            return false;
+        }
+
+        if !pump_ssh_pair(client, slot, c2s, s2c) {
+            return false;
+        }
+
+        if expected
+            .iter()
+            .all(|needle| contains_bytes(client.received(), needle))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn run_ssh_selftest() -> bool {
+    if !SSH_TEST_SLOT.install(SshServerConfig::default_config()) {
+        return false;
+    }
+    let tunnel = tunnel_config();
+    let mut control = KernelRouterControl::new(
+        &MGMT_TEST_A,
+        None,
+        &SHARED_TEST,
+        tunnel,
+    );
+    let mut client = SshTestClient::new();
+    let mut shell = RouterShell::new(false);
+    let mut c2s = [0u8; 4096];
+    let mut s2c = [0u8; 4096];
+
+    let mut ready = false;
+    for _ in 0..2000 {
+        if !pump_ssh_pair(&mut client, &SSH_TEST_SLOT, &mut c2s, &mut s2c) {
+            SSH_TEST_SLOT.clear();
+            return false;
+        }
+        let auth = client.authenticated()
+            && SSH_TEST_SLOT
+                .with(|server| server.is_authenticated())
+                .unwrap_or(false);
+        let shell_open = client.shell_requested()
+            && SSH_TEST_SLOT
+                .with(|server| server.is_shell_open())
+                .unwrap_or(false);
+        if auth && shell_open {
+            ready = true;
+            break;
+        }
+    }
+    if !ready {
+        SSH_TEST_SLOT.clear();
+        return false;
+    }
+    control.set_ssh_status(true, true);
+
+    let status_ok = run_ssh_shell_command(
+        &mut client,
+        &SSH_TEST_SLOT,
+        &mut shell,
+        &mut control,
+        b"show status\n",
+        &[b"Online cores:", b"NIC count:", b"SSH authenticated: true"],
+        &mut c2s,
+        &mut s2c,
+    );
+    let tunnel_ok = status_ok
+        && run_ssh_shell_command(
+            &mut client,
+            &SSH_TEST_SLOT,
+            &mut shell,
+            &mut control,
+            b"tunnel show\n",
+            &[
+                b"Tunnel port 1",
+                b"tunnel_mtu 1280",
+                b"max_mss 1360",
+            ],
+            &mut c2s,
+            &mut s2c,
+        );
+    SSH_TEST_SLOT.clear();
+    status_ok && tunnel_ok
+}
+
+fn run_cli_selftest() -> bool {
+    let tunnel = tunnel_config();
+    let mut control = KernelRouterControl::new(
+        &MGMT_TEST_A,
+        None,
+        &SHARED_TEST,
+        tunnel,
+    );
+    let mut shell = RouterShell::new(true);
+    let mut out = ShellOutput::new();
+
+    shell.execute_line("help", &mut control, &mut out);
+    let help_ok = out.as_str().contains("Commands:") && out.as_str().contains("show status");
+    out.clear();
+
+    shell.execute_line("show status", &mut control, &mut out);
+    let status_ok = out.as_str().contains("Online cores:")
+        && out.as_str().contains("NIC count:");
+    out.clear();
+
+    shell.execute_line(
+        "route add 172.16.0.0/12 via 10.0.0.2 dev 1 metric 5",
+        &mut control,
+        &mut out,
+    );
+    let route_add_ok = out.as_str().contains("Added IPv4 route 172.16.0.0/12");
+    out.clear();
+
+    shell.execute_line("show route", &mut control, &mut out);
+    let route_show_ok = out.as_str().contains("IPv4 routes:")
+        && out.as_str().contains("172.16.0.0/12");
+    out.clear();
+
+    shell.execute_line("bench 128", &mut control, &mut out);
+    let bench_ok = out.as_str().contains("BENCH")
+        && out.as_str().contains("packets=128")
+        && out.as_str().contains("cycles=");
+    out.clear();
+
+    // Also exercise the serial line-editing path.
+    let action = shell.feed_bytes(b"show status\r\n", &mut control, &mut out);
+    let feed_ok = action == ShellAction::Continue
+        && out.as_str().contains("Online cores:")
+        && out.as_str().contains("l2rt> ");
+
+    help_ok && status_ok && route_add_ok && route_show_ok && bench_ok && feed_ok
+}
+
+extern "C" fn router_selftest_entry(_argument: usize) -> u64 {
+    let mut ok = true;
+
+    if run_control_plane_selftest() {
+        serial_println!(
+            "[selftest] PASS: control-plane IPv4/IPv6 TCP ARP/NDP LPM ICMPv4/v6 ping"
+        );
+    } else {
+        serial_println!("[selftest] FAIL: control-plane self-test failed");
+        ok = false;
+    }
+
+    if run_ssh_selftest() {
+        serial_println!("[selftest] PASS: SSH-2.0 sunset + RouterShell encrypted channel");
+    } else {
+        serial_println!("[selftest] FAIL: SSH-2.0/RouterShell self-test failed");
+        ok = false;
+    }
+
+    if run_cli_selftest() {
+        serial_println!("[selftest] PASS: Serial/CLI RouterShell commands");
+    } else {
+        serial_println!("[selftest] FAIL: Serial/CLI RouterShell command self-test failed");
+        ok = false;
+    }
+
+    if ok { 1 } else { 0 }
+}
+
+pub fn run_self_tests() -> bool {
+    let result = unsafe {
+        l2rt_router_call_on_stack(
+            router_stack_top(),
+            router_selftest_entry as *const () as usize,
+            0,
+        )
+    };
+    result != 0
+}
+
+// ---------------------------------------------------------------------------
+// Interactive live event loop
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "interactive")]
+mod interactive {
+    use super::*;
+    use crate::io::qemu_exit;
+    use crate::serial;
+
+    pub fn run() -> ! {
+        unsafe {
+            l2rt_router_call_on_stack(
+                router_stack_top(),
+                interactive_entry as *const () as usize,
+                0,
+            );
+        }
+        loop {
+            unsafe {
+                core::arch::asm!("cli; hlt", options(nomem, nostack));
+            }
+        }
+    }
+
+    extern "C" fn interactive_entry(_argument: usize) -> u64 {
+        interactive_loop();
+        0
+    }
+
+    fn interactive_loop() {
+        let tunnel = tunnel_config();
+        let nic_mac = virtio_net::nic_info(0)
+            .map(|nic| nic.mac)
+            .unwrap_or(LOCAL_MAC);
+        MGMT_LIVE.init(StackConfig::new(nic_mac, LOCAL_IPV4, LOCAL_IPV6_CIDR));
+        if !configure_router(&SHARED_LIVE, tunnel) {
+            serial_println!("[live] failed to configure router ports");
+            return;
+        }
+
+        let mut control = KernelRouterControl::new(
+            &MGMT_LIVE,
+            None,
+            &SHARED_LIVE,
+            tunnel,
+        );
+        let mut serial_shell = RouterShell::new(true);
+        let mut ssh_shell = RouterShell::new(false);
+        let mut serial_out = ShellOutput::new();
+        let mut ssh_shell_out = ShellOutput::new();
+
+        serial_shell.write_banner_and_prompt(&mut serial_out);
+        serial::write_bytes(serial_out.as_bytes());
+        serial_out.clear();
+
+        let mut rx_frame = [0u8; 1514];
+        let mut tcp_in = [0u8; 4096];
+        let mut shell_in = [0u8; 512];
+        let mut tcp_out = [0u8; 4096];
+        let mut ssh_pending_tx = [0u8; 16 * 1024];
+        let mut ssh_pending_len = 0usize;
+        let mut ssh_pending_off = 0usize;
+        let mut live_session_present = false;
+        let mut ssh_shell_announced = false;
+        let mut tcp_connected = false;
+        let mut ssh_authenticated = false;
+
+        loop {
+            // ---- Serial console -------------------------------------------------
+            while let Some(byte) = serial::try_read_byte() {
+                let action = serial_shell.feed_bytes(
+                    &[byte],
+                    &mut control,
+                    &mut serial_out,
+                );
+                if !serial_out.is_empty() {
+                    serial::write_bytes(serial_out.as_bytes());
+                    serial_out.clear();
+                }
+                match action {
+                    ShellAction::Continue => {}
+                    ShellAction::ExitSession => {
+                        serial_shell = RouterShell::new(true);
+                        serial_shell.write_banner_and_prompt(&mut serial_out);
+                        serial::write_bytes(serial_out.as_bytes());
+                        serial_out.clear();
+                    }
+                    ShellAction::Shutdown => {
+                        qemu_exit(0x10);
+                        return;
+                    }
+                }
+            }
+
+            // ---- VirtIO-Net RX/TX + TCP transport ------------------------------
+            let tick_amount = router_tick();
+            let millis = now_ms();
+            let mut tcp_in_len = 0usize;
+            let has_nic = virtio_net::nic_count() > 0;
+
+            MGMT_LIVE.with(|stack| {
+                if has_nic {
+                    let mut received = 0usize;
+                    while received < 32 {
+                        match virtio_net::poll_rx(0, &mut rx_frame) {
+                            Some(len) => {
+                                let _ = stack.push_rx_frame(&rx_frame[..len], tick_amount);
+                                received += 1;
+                            }
+                            None => break,
+                        }
+                    }
+                }
+                let _ = stack.poll(millis);
+                tcp_connected = stack.ssh_is_connected();
+                while tcp_in_len < tcp_in.len() {
+                    let n = stack.ssh_recv(&mut tcp_in[tcp_in_len..]);
+                    if n == 0 {
+                        break;
+                    }
+                    tcp_in_len += n;
+                }
+                if ssh_pending_off < ssh_pending_len {
+                    let sent = stack.ssh_send(&ssh_pending_tx[ssh_pending_off..ssh_pending_len]);
+                    ssh_pending_off += sent;
+                    if sent > 0 {
+                        let _ = stack.poll(millis);
+                    }
+                }
+                if has_nic {
+                    while let Some(packet) = stack.pop_tx_frame() {
+                        let mut ok = virtio_net::send_tx(0, packet.as_slice());
+                        let mut spins = 0usize;
+                        while !ok && spins < 2000 {
+                            core::hint::spin_loop();
+                            ok = virtio_net::send_tx(0, packet.as_slice());
+                            spins += 1;
+                        }
+                    }
+                }
+            });
+            if ssh_pending_off == ssh_pending_len {
+                ssh_pending_len = 0;
+                ssh_pending_off = 0;
+            } else if ssh_pending_off > 0 {
+                ssh_pending_tx.copy_within(ssh_pending_off..ssh_pending_len, 0);
+                ssh_pending_len -= ssh_pending_off;
+                ssh_pending_off = 0;
+            }
+
+            // ---- SSH session lifecycle -----------------------------------------
+            if !tcp_connected {
+                if live_session_present {
+                    SSH_LIVE_SLOT.clear();
+                    live_session_present = false;
+                }
+                ssh_pending_len = 0;
+                ssh_pending_off = 0;
+                ssh_shell_out.clear();
+                ssh_authenticated = false;
+                ssh_shell_announced = false;
+            } else if !live_session_present {
+                if SSH_LIVE_SLOT.install(SshServerConfig::default_config()) {
+                    live_session_present = true;
+                    ssh_shell = RouterShell::new(false);
+                    ssh_shell_announced = false;
+                    ssh_pending_len = 0;
+                    ssh_pending_off = 0;
+                } else {
+                    tcp_in_len = 0;
+                }
+            }
+
+            // ---- SSH engine input + field shell input --------------------------
+            let mut shell_in_len = 0usize;
+            let mut session_failed = false;
+            let mut announce_banner = false;
+            if live_session_present {
+                let present = SSH_LIVE_SLOT
+                    .with(|server| {
+                        let mut offset = 0usize;
+                        while offset < tcp_in_len {
+                            match server.step_rx(&tcp_in[offset..tcp_in_len]) {
+                                Ok(0) => break,
+                                Ok(consumed) => offset += consumed,
+                                Err(_) => {
+                                    session_failed = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if !session_failed {
+                            loop {
+                                let room = shell_in.len() - shell_in_len;
+                                if room == 0 {
+                                    break;
+                                }
+                                match server.read_shell_input(&mut shell_in[shell_in_len..]) {
+                                    Ok(0) => break,
+                                    Ok(n) => shell_in_len += n,
+                                    Err(_) => {
+                                        session_failed = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            ssh_authenticated = server.is_authenticated();
+                            if server.is_shell_open() && !ssh_shell_announced {
+                                announce_banner = true;
+                            }
+                        }
+                    })
+                    .is_some();
+                if !present {
+                    session_failed = true;
+                }
+            }
+
+            if session_failed {
+                SSH_LIVE_SLOT.clear();
+                live_session_present = false;
+                ssh_authenticated = false;
+                ssh_shell_announced = false;
+                ssh_pending_len = 0;
+                ssh_pending_off = 0;
+                ssh_shell_out.clear();
+                shell_in_len = 0;
+                announce_banner = false;
+            }
+            control.set_ssh_status(tcp_connected && live_session_present, ssh_authenticated);
+
+            // ---- Feed RouterShell ----------------------------------------------
+            if live_session_present {
+                if announce_banner {
+                    ssh_shell.write_banner_and_prompt(&mut ssh_shell_out);
+                    ssh_shell_announced = true;
+                }
+                if shell_in_len > 0 {
+                    let action = ssh_shell.feed_bytes(
+                        &shell_in[..shell_in_len],
+                        &mut control,
+                        &mut ssh_shell_out,
+                    );
+                    match action {
+                        ShellAction::Continue => {}
+                        ShellAction::ExitSession => {
+                            ssh_shell = RouterShell::new(false);
+                            ssh_shell_announced = false;
+                        }
+                        ShellAction::Shutdown => {
+                            qemu_exit(0x10);
+                            return;
+                        }
+                    }
+                }
+            } else {
+                ssh_shell_out.clear();
+            }
+
+            // ---- SSH engine output ---------------------------------------------
+            if live_session_present && !session_failed {
+                let present = SSH_LIVE_SLOT
+                    .with(|server| {
+                        if !ssh_shell_out.is_empty() {
+                            let bytes = ssh_shell_out.as_bytes();
+                            let _ = server.write_shell_output(bytes);
+                            ssh_shell_out.clear();
+                        }
+                        loop {
+                            match server.step_tx(&mut tcp_out) {
+                                Ok(0) => break,
+                                Ok(count) => {
+                                    if ssh_pending_len + count <= ssh_pending_tx.len() {
+                                        ssh_pending_tx
+                                            [ssh_pending_len..ssh_pending_len + count]
+                                            .copy_from_slice(&tcp_out[..count]);
+                                        ssh_pending_len += count;
+                                    }
+                                }
+                                Err(_) => {
+                                    session_failed = true;
+                                    break;
+                                }
+                            }
+                        }
+                    })
+                    .is_some();
+                if !present {
+                    session_failed = true;
+                }
+            }
+            if session_failed {
+                SSH_LIVE_SLOT.clear();
+                live_session_present = false;
+                ssh_authenticated = false;
+                ssh_shell_announced = false;
+                ssh_pending_len = 0;
+                ssh_pending_off = 0;
+                ssh_shell_out.clear();
+            }
+
+            core::hint::spin_loop();
+        }
+    }
+}
+
+#[cfg(feature = "interactive")]
+pub fn run_interactive() -> ! {
+    interactive::run()
+}

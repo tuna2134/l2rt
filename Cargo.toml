@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/l2rt-core",
+    "crates/l2rt-kernel",
+]
+default-members = [
+    "crates/l2rt-core",
+]
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = 3
+lto = "fat"
+codegen-units = 1
