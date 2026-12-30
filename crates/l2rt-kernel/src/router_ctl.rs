@@ -448,6 +448,7 @@ pub struct KernelRouterControl {
     is_live: bool,
     lan_mac: MacAddr,
     lan_disabled: bool,
+    lan_ra_configured: bool,
     extra_ifaces: [NicConfigState; virtio_net::MAX_NICS],
     tunnel_mac: MacAddr,
     tunnel: Option<EtherIpTunnelConfig>,
@@ -477,6 +478,7 @@ impl KernelRouterControl {
             is_live: true,
             lan_mac,
             lan_disabled: false,
+            lan_ra_configured: false,
             extra_ifaces: [NicConfigState::EMPTY; virtio_net::MAX_NICS],
             tunnel_mac,
             tunnel: None,
@@ -503,6 +505,7 @@ impl KernelRouterControl {
             is_live: false,
             lan_mac: detect_lan_mac().unwrap_or(LOCAL_MAC),
             lan_disabled: false,
+            lan_ra_configured: false,
             extra_ifaces: [NicConfigState::EMPTY; virtio_net::MAX_NICS],
             tunnel_mac: tunnel.local_mac,
             tunnel: Some(tunnel),
@@ -558,6 +561,7 @@ impl KernelRouterControl {
             .copied();
         if let Some(iface) = selected_iface {
             self.lan_disabled = iface.disabled;
+            self.lan_ra_configured = iface.ipv6_ra;
             self.slot.with(|stack| {
                 stack.set_ipv4(iface.ipv4);
                 stack.set_ipv6(iface.ipv6);
@@ -568,6 +572,7 @@ impl KernelRouterControl {
             });
         } else {
             self.lan_disabled = false;
+            self.lan_ra_configured = false;
             self.slot.with(|stack| {
                 stack.set_ipv4(None);
                 stack.set_ipv6(None);
@@ -768,7 +773,7 @@ impl RouterControl for KernelRouterControl {
                 if i == 0 {
                     let state = if self.lan_disabled {
                         InterfaceState::Disabled
-                    } else if lan_ipv4.is_some() || lan_ipv6.is_some() {
+                    } else if lan_ipv4.is_some() || lan_ipv6.is_some() || self.lan_ra_configured {
                         InterfaceState::Enabled
                     } else {
                         InterfaceState::Unconfigured
@@ -840,7 +845,7 @@ impl RouterControl for KernelRouterControl {
             .unwrap_or((None, None, false));
         let lan_state = if self.lan_disabled {
             InterfaceState::Disabled
-        } else if ipv4.is_some() || ipv6.is_some() {
+        } else if ipv4.is_some() || ipv6.is_some() || self.lan_ra_configured {
             InterfaceState::Enabled
         } else {
             InterfaceState::Unconfigured
@@ -2361,6 +2366,8 @@ mod interactive {
         let mut tcp_connected = false;
         let mut ssh_authenticated = false;
         let has_nic = virtio_net::nic_count() > 0;
+        let mut last_rs_ms = now_ms();
+        let mut rs_attempts: u32 = 0;
         const IDLE_HALT_THRESHOLD: u32 = 2000;
         let mut idle_spins = 0u32;
 
@@ -2402,6 +2409,32 @@ mod interactive {
             let tick_amount = router_tick();
             let millis = now_ms();
             let mut tcp_in_len = 0usize;
+
+            // Periodic Router Solicitation retries (RFC 4861): if autoconf is
+            // enabled but no RA-derived address exists yet (e.g. the bridge
+            // link came up after boot), re-send RS with backoff.
+            if has_nic && !control.lan_disabled {
+                let needs_rs = MGMT_LIVE
+                    .with(|stack| {
+                        stack.ipv6_ra_autoconf() && stack.effective_ipv6().is_none()
+                    })
+                    .unwrap_or(false);
+                if needs_rs {
+                    let interval_ms = if rs_attempts < 5 { 4000 } else { 30000 };
+                    if millis.saturating_sub(last_rs_ms) >= interval_ms {
+                        let sent = MGMT_LIVE
+                            .with(|stack| stack.send_router_solicitation())
+                            .unwrap_or(false);
+                        last_rs_ms = millis;
+                        rs_attempts = rs_attempts.saturating_add(1);
+                        if sent {
+                            had_activity = true;
+                        }
+                    }
+                } else {
+                    rs_attempts = 0;
+                }
+            }
 
             MGMT_LIVE.with(|stack| {
                 if has_nic {

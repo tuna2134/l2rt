@@ -1,7 +1,7 @@
 //! Minimal legacy VirtIO-Net driver discovery and virtqueue setup.
 
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 
 use l2rt_core::MacAddr;
 
@@ -22,7 +22,7 @@ pub const RX_SLOT_COUNT: usize = 16;
 pub const TX_SLOT_COUNT: usize = 8;
 const VIRTIO_NET_HDR_LEN_LEGACY: usize = 10;
 const VIRTIO_NET_HDR_LEN_MODERN: usize = 12;
-const VIRTIO_NET_FRAME_MAX: usize = 1514;
+const VIRTIO_NET_FRAME_MAX: usize = 1522;
 const VIRTIO_NET_PACKET_SIZE: usize = VIRTIO_NET_HDR_LEN_MODERN + VIRTIO_NET_FRAME_MAX;
 const VIRTQ_DESC_F_WRITE: u16 = 2;
 
@@ -35,9 +35,11 @@ const COMMON_DFSELECT: u64 = 0x00;
 const COMMON_DF: u64 = 0x04;
 const COMMON_GFSELECT: u64 = 0x08;
 const COMMON_GF: u64 = 0x0C;
+const COMMON_MSIX_CONFIG: u64 = 0x10;
 const COMMON_STATUS: u64 = 0x14;
 const COMMON_Q_SELECT: u64 = 0x16;
 const COMMON_Q_SIZE: u64 = 0x18;
+const COMMON_Q_MSIX_VECTOR: u64 = 0x1A;
 const COMMON_Q_ENABLE: u64 = 0x1C;
 const COMMON_Q_NOTIFY_OFF: u64 = 0x1E;
 const COMMON_Q_DESC: u64 = 0x20;
@@ -57,6 +59,7 @@ const VIRTIO_STATUS_ACKNOWLEDGE: u8 = 1;
 const VIRTIO_STATUS_DRIVER: u8 = 2;
 const VIRTIO_STATUS_DRIVER_OK: u8 = 4;
 const VIRTIO_STATUS_FEATURES_OK: u8 = 8;
+const VIRTIO_MSI_NO_VECTOR: u16 = 0xFFFF;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -219,6 +222,8 @@ pub struct NicInfo {
     pub mac: MacAddr,
     pub device_id: u16,
     pub present: bool,
+    #[allow(dead_code)]
+    pub is_modern: bool,
 }
 
 impl NicInfo {
@@ -228,6 +233,7 @@ impl NicInfo {
             mac: MacAddr::ZERO,
             device_id: 0,
             present: false,
+            is_modern: false,
         }
     }
 }
@@ -251,6 +257,10 @@ static NICS: SpinLock<NicTable> = SpinLock::new(NicTable::new());
 static NIC_READY: [AtomicBool; MAX_NICS] = [const { AtomicBool::new(false) }; MAX_NICS];
 /// Number of devices that have completed initialization.
 static NIC_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// Per-NIC received packet counters (frames delivered by the driver).
+static NIC_RX_PACKETS: [AtomicU64; MAX_NICS] = [const { AtomicU64::new(0) }; MAX_NICS];
+/// Per-NIC transmitted packet counters (frames enqueued to the device).
+static NIC_TX_PACKETS: [AtomicU64; MAX_NICS] = [const { AtomicU64::new(0) }; MAX_NICS];
 
 #[derive(Clone, Copy)]
 struct ModernCaps {
@@ -326,15 +336,20 @@ pub fn init_device(device: &PciDevice) -> bool {
         return false;
     }
 
+    // Prefer VirtIO 1.0 modern transport whenever capability structures are
+    // available, including transitional (0x1000) devices whose legacy queue
+    // size may exceed our static ring. Modern transport can shrink the queue
+    // to VIRTQ_SIZE and supports 64-bit queue addresses.
+    if let Some(caps) = find_modern_caps(device) {
+        return init_modern_device(device, caps);
+    }
+
     // Legacy virtio exposes an I/O BAR as BAR0 (bit 0 set).
     if (device.bar0 & 1) != 0 && (device.bar0 & !0x3) != 0 {
         return init_legacy_device(device);
     }
 
-    match find_modern_caps(device) {
-        Some(caps) => init_modern_device(device, caps),
-        None => false,
-    }
+    false
 }
 
 fn allocate_slot() -> Option<usize> {
@@ -399,9 +414,16 @@ fn init_legacy_device(device: &PciDevice) -> bool {
     nic_queues.reset();
 
     // Queue 0: receive queue.
-    setup_queue(io_base, 0, &mut nic_queues.rx);
+    let rx_ok = setup_queue(io_base, 0, &mut nic_queues.rx);
     // Queue 1: transmit queue.
-    setup_queue(io_base, 1, &mut nic_queues.tx);
+    let tx_ok = setup_queue(io_base, 1, &mut nic_queues.tx);
+    if !rx_ok || !tx_ok {
+        // Legacy transport cannot shrink an oversized device queue. Reset the
+        // device and release the slot instead of silently running dead queues.
+        outb(io_base + LEGACY_DEVICE_STATUS, 0);
+        release_slot(slot);
+        return false;
+    }
     populate_rx_queue(nic_queues);
 
     outb(
@@ -418,6 +440,7 @@ fn init_legacy_device(device: &PciDevice) -> bool {
             mac: MacAddr::new(mac_bytes),
             device_id: device.device_id,
             present: true,
+            is_modern: false,
         };
     }
     NIC_READY[slot].store(true, Ordering::Release);
@@ -472,6 +495,7 @@ fn mmio_write_u64(addr: u64, value: u64) {
 
 fn setup_modern_queue(common_cfg: u64, queue_index: u16, queue: &mut Virtqueue) -> Option<u16> {
     mmio_write_u16(common_cfg + COMMON_Q_SELECT, queue_index);
+    mmio_write_u16(common_cfg + COMMON_Q_MSIX_VECTOR, VIRTIO_MSI_NO_VECTOR);
     let qsize = mmio_read_u16(common_cfg + COMMON_Q_SIZE);
     if qsize == 0 || (qsize as usize) < VIRTQ_SIZE {
         return None;
@@ -508,6 +532,10 @@ fn init_modern_device(device: &PciDevice, caps: ModernCaps) -> bool {
         }
         core::hint::spin_loop();
     }
+
+    // We do not use MSI-X; explicitly disable configuration and per-queue
+    // interrupt vectors so the device never signals a stale vector.
+    mmio_write_u16(common + COMMON_MSIX_CONFIG, VIRTIO_MSI_NO_VECTOR);
 
     mmio_write_u8(
         common + COMMON_STATUS,
@@ -592,10 +620,17 @@ fn init_modern_device(device: &PciDevice, caps: ModernCaps) -> bool {
             mac: MacAddr::new(mac_bytes),
             device_id: device.device_id,
             present: true,
+            is_modern: true,
         };
     }
     NIC_READY[slot].store(true, Ordering::Release);
     NIC_COUNT.store(slot + 1, Ordering::Release);
+
+    crate::serial_println!(
+        "[virtio-net] nic{} initialized in modern VirtIO 1.0 mode (qsize={})",
+        slot,
+        VIRTQ_SIZE
+    );
 
     true
 }
@@ -719,6 +754,7 @@ pub fn poll_rx(nic_index: usize, out: &mut [u8]) -> Option<usize> {
     // Keep a full barrier before the MMIO/PIO kick.
     fence(Ordering::SeqCst);
     notify_queue(nic, 0);
+    NIC_RX_PACKETS[nic_index].fetch_add(1, Ordering::Relaxed);
     Some(copy_len)
 }
 
@@ -799,6 +835,9 @@ pub fn poll_rx_batch(nic_index: usize, frames: &mut [l2rt_core::PacketBuf]) -> u
         // Full barrier immediately before the device kick.
         fence(Ordering::SeqCst);
         notify_queue(nic, 0);
+    }
+    if count > 0 {
+        NIC_RX_PACKETS[nic_index].fetch_add(count as u64, Ordering::Relaxed);
     }
     count
 }
@@ -881,6 +920,7 @@ pub fn send_tx_batch(nic_index: usize, frames: &[l2rt_core::PacketBuf]) -> usize
         // Full barrier immediately before the device kick.
         fence(Ordering::SeqCst);
         notify_queue(nic, 1);
+        NIC_TX_PACKETS[nic_index].fetch_add(count as u64, Ordering::Relaxed);
     }
     count
 }
@@ -948,18 +988,21 @@ pub fn send_tx(nic_index: usize, frame: &[u8]) -> bool {
     // Full barrier immediately before the device kick.
     fence(Ordering::SeqCst);
     notify_queue(nic, 1);
+    NIC_TX_PACKETS[nic_index].fetch_add(1, Ordering::Relaxed);
     true
 }
 
-fn setup_queue(io_base: u16, queue_index: u16, queue: &mut Virtqueue) {
+fn setup_queue(io_base: u16, queue_index: u16, queue: &mut Virtqueue) -> bool {
     outw(io_base + LEGACY_QUEUE_SELECT, queue_index);
     let device_queue_size = inw(io_base + LEGACY_QUEUE_SIZE);
-    if device_queue_size as usize > VIRTQ_SIZE {
-        // The device chose a larger ring than our static allocation.
-        return;
+    if device_queue_size == 0 || device_queue_size as usize > VIRTQ_SIZE {
+        // The device chose an unsupported ring size; legacy transport cannot
+        // shrink it, so report failure rather than leaving the queue dead.
+        return false;
     }
     let queue_address = (queue.phys_address() >> 12) as u32;
     outl(io_base + LEGACY_QUEUE_ADDRESS, queue_address);
+    true
 }
 
 /// Number of initialized VirtIO-Net devices.
@@ -975,4 +1018,16 @@ pub fn nic_info(index: usize) -> Option<NicInfo> {
     } else {
         None
     }
+}
+
+/// Return `(rx_packets, tx_packets)` counters for `nic_index`.
+#[allow(dead_code)]
+pub fn nic_rx_tx_packets(nic_index: usize) -> (u64, u64) {
+    if nic_index >= MAX_NICS {
+        return (0, 0);
+    }
+    (
+        NIC_RX_PACKETS[nic_index].load(Ordering::Relaxed),
+        NIC_TX_PACKETS[nic_index].load(Ordering::Relaxed),
+    )
 }
