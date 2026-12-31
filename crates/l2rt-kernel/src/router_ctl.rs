@@ -3008,8 +3008,28 @@ mod interactive {
                 let present = SSH_LIVE_SLOT
                     .with(|server| {
                         if !ssh_shell_out.is_empty() {
-                            let bytes = ssh_shell_out.as_bytes();
-                            let _ = server.write_shell_output(bytes);
+                            // SSH clients run the local terminal in raw mode
+                            // without ONLCR, so translate bare `\n` into `\r\n`
+                            // while preserving existing `\r\n` pairs.
+                            let mut crlf_buf = [0u8; 512];
+                            let mut crlf_len = 0usize;
+                            let mut prev_was_cr = false;
+                            for &byte in ssh_shell_out.as_bytes() {
+                                if crlf_len + 2 > crlf_buf.len() {
+                                    let _ = server.write_shell_output(&crlf_buf[..crlf_len]);
+                                    crlf_len = 0;
+                                }
+                                if byte == b'\n' && !prev_was_cr {
+                                    crlf_buf[crlf_len] = b'\r';
+                                    crlf_len += 1;
+                                }
+                                crlf_buf[crlf_len] = byte;
+                                crlf_len += 1;
+                                prev_was_cr = byte == b'\r';
+                            }
+                            if crlf_len > 0 {
+                                let _ = server.write_shell_output(&crlf_buf[..crlf_len]);
+                            }
                             ssh_shell_out.clear();
                         }
                         loop {
