@@ -668,10 +668,16 @@ mod tests {
 
         let mut storage = MemoryConfigStorage::new();
         save_config(&mut storage, &config).expect("save");
+        assert!(!storage.as_bytes().windows(b"s3cr3t-pass".len()).any(|w| w == b"s3cr3t-pass"));
         let loaded = load_config(&storage).expect("load");
         assert_eq!(loaded, config);
         assert!(loaded.login_configured);
         assert_eq!(loaded.login_user(), "netops");
-        assert_eq!(loaded.login_password(), "s3cr3t-pass");
+        assert_eq!(loaded.login_salt, config.login_salt);
+        assert_eq!(loaded.login_hash, config.login_hash);
+        assert_eq!(
+            crate::ssh::hash_password(&loaded.login_salt, b"s3cr3t-pass"),
+            loaded.login_hash
+        );
     }
 }

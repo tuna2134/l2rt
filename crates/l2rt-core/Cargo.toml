@@ -15,4 +15,5 @@ sunset = { version = "0.6.0", default-features = false }
 chacha20 = { version = "0.9.1", default-features = false }
 poly1305 = { version = "0.9.1", default-features = false }
 subtle = { version = "2.6.1", default-features = false }
+sha2 = { version = "0.11.3", default-features = false }
 

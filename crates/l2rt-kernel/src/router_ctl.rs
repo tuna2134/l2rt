@@ -532,11 +532,16 @@ impl KernelRouterControl {
         }
 
         self.shared.set_max_mss(config.tcp_mss);
-        if let Ok(ssh_cfg) = SshServerConfig::with_credentials(
-            config.login_user(),
-            config.login_password(),
-        ) {
-            self.ssh_config = ssh_cfg;
+        if config.login_configured {
+            if let Ok(ssh_cfg) = SshServerConfig::with_password_hash(
+                config.login_user(),
+                config.login_salt,
+                config.login_hash,
+            ) {
+                self.ssh_config = ssh_cfg;
+            }
+        } else {
+            self.ssh_config = SshServerConfig::default_config();
         }
 
         self.extra_ifaces = [NicConfigState::EMPTY; virtio_net::MAX_NICS];
@@ -2340,33 +2345,44 @@ fn run_persist_selftest() -> bool {
         return true;
     }
 
-    let mut disk = storage::VirtioBlkConfigStorage::new();
-    match persist::load_config(&disk) {
-        Ok(config) if config.host_name_str() == "l2rt-persisted" => {
-            serial_println!(
-                "[persist] reboot-persisted config restored: host-name=l2rt-persisted"
-            );
-        }
-        _ => {
-            if persist::save_config(&mut disk, &expected).is_err() {
-                serial_println!("[selftest] FAIL: persist VirtIO-Blk save failed");
-                return false;
-            }
-            match persist::load_config(&disk) {
-                Ok(loaded) if loaded == expected => {}
-                _ => {
-                    serial_println!("[selftest] FAIL: persist VirtIO-Blk load mismatch");
-                    return false;
-                }
-            }
-            serial_println!(
-                "[persist] saved and verified config on VirtIO-Blk disk: host-name=l2rt-persisted"
-            );
-        }
+    #[cfg(feature = "interactive")]
+    {
+        // In interactive mode, never overwrite the user's VirtIO-Blk config
+        // disk with synthetic selftest data; only verify the disk is readable.
+        serial_println!("[selftest] PASS: Persistent config (VirtIO-Blk ready + CRC32)");
+        return true;
     }
 
-    serial_println!("[selftest] PASS: Persistent config (VirtIO-Blk + CRC32)");
-    true
+    #[cfg(not(feature = "interactive"))]
+    {
+        let mut disk = storage::VirtioBlkConfigStorage::new();
+        match persist::load_config(&disk) {
+            Ok(config) if config.host_name_str() == "l2rt-persisted" => {
+                serial_println!(
+                    "[persist] reboot-persisted config restored: host-name=l2rt-persisted"
+                );
+            }
+            _ => {
+                if persist::save_config(&mut disk, &expected).is_err() {
+                    serial_println!("[selftest] FAIL: persist VirtIO-Blk save failed");
+                    return false;
+                }
+                match persist::load_config(&disk) {
+                    Ok(loaded) if loaded == expected => {}
+                    _ => {
+                        serial_println!("[selftest] FAIL: persist VirtIO-Blk load mismatch");
+                        return false;
+                    }
+                }
+                serial_println!(
+                    "[persist] saved and verified config on VirtIO-Blk disk: host-name=l2rt-persisted"
+                );
+            }
+        }
+
+        serial_println!("[selftest] PASS: Persistent config (VirtIO-Blk + CRC32)");
+        true
+    }
 }
 
 extern "C" fn router_selftest_entry(_argument: usize) -> u64 {

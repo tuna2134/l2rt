@@ -432,8 +432,8 @@ pub struct JunosConfig {
     pub login_configured: bool,
     pub login_user: [u8; 32],
     pub login_user_len: usize,
-    pub login_password: [u8; 32],
-    pub login_password_len: usize,
+    pub login_salt: [u8; 8],
+    pub login_hash: [u8; 32],
 }
 
 impl JunosConfig {
@@ -452,8 +452,8 @@ impl JunosConfig {
         login_configured: false,
         login_user: [0u8; 32],
         login_user_len: 0,
-        login_password: [0u8; 32],
-        login_password_len: 0,
+        login_salt: [0u8; 8],
+        login_hash: [0u8; 32],
     };
 
     pub const fn new() -> Self {
@@ -465,14 +465,6 @@ impl JunosConfig {
             core::str::from_utf8(&self.login_user[..self.login_user_len]).unwrap_or("admin")
         } else {
             "admin"
-        }
-    }
-
-    pub fn login_password(&self) -> &str {
-        if self.login_configured && self.login_password_len > 0 && self.login_password_len <= 32 {
-            core::str::from_utf8(&self.login_password[..self.login_password_len]).unwrap_or("l2rt")
-        } else {
-            "l2rt"
         }
     }
 
@@ -488,12 +480,37 @@ impl JunosConfig {
         if !valid_field(password) {
             return Err("invalid login password");
         }
+        let salt = crate::ssh::derive_salt(user.as_bytes(), password.as_bytes());
+        let hash = crate::ssh::hash_password(&salt, password.as_bytes());
         self.login_user = [0u8; 32];
         self.login_user[..user.len()].copy_from_slice(user.as_bytes());
         self.login_user_len = user.len();
-        self.login_password = [0u8; 32];
-        self.login_password[..password.len()].copy_from_slice(password.as_bytes());
-        self.login_password_len = password.len();
+        self.login_salt = salt;
+        self.login_hash = hash;
+        self.login_configured = true;
+        Ok(())
+    }
+
+    pub fn set_login_encrypted(
+        &mut self,
+        user: &str,
+        encrypted: &str,
+    ) -> Result<(), &'static str> {
+        fn valid_field(value: &str) -> bool {
+            !value.is_empty()
+                && value.len() <= 32
+                && value.bytes().all(|b| (0x21..=0x7e).contains(&b))
+        }
+        if !valid_field(user) {
+            return Err("invalid login username");
+        }
+        let (salt, hash) = crate::ssh::parse_encrypted_password(encrypted)
+            .ok_or("invalid encrypted password format")?;
+        self.login_user = [0u8; 32];
+        self.login_user[..user.len()].copy_from_slice(user.as_bytes());
+        self.login_user_len = user.len();
+        self.login_salt = salt;
+        self.login_hash = hash;
         self.login_configured = true;
         Ok(())
     }
@@ -502,8 +519,8 @@ impl JunosConfig {
         self.login_configured = false;
         self.login_user = [0u8; 32];
         self.login_user_len = 0;
-        self.login_password = [0u8; 32];
-        self.login_password_len = 0;
+        self.login_salt = [0u8; 8];
+        self.login_hash = [0u8; 32];
     }
 
     pub fn host_name_str(&self) -> &str {
@@ -684,7 +701,9 @@ impl JunosConfig {
             writeln!(out, "    login {{")?;
             writeln!(out, "        user {} {{", self.login_user())?;
             writeln!(out, "            authentication {{")?;
-            writeln!(out, "                plain-text-password {};", self.login_password())?;
+            write!(out, "                encrypted-password \"")?;
+            crate::ssh::format_encrypted_password(&self.login_salt, &self.login_hash, out)?;
+            writeln!(out, "\";")?;
             writeln!(out, "            }}")?;
             writeln!(out, "        }}")?;
             writeln!(out, "    }}")?;
@@ -825,12 +844,13 @@ impl JunosConfig {
     pub fn write_set(&self, out: &mut dyn Write) -> fmt::Result {
         writeln!(out, "set system host-name {}", self.host_name_str())?;
         if self.login_configured {
-            writeln!(
+            write!(
                 out,
-                "set system login user {} authentication plain-text-password {}",
-                self.login_user(),
-                self.login_password()
+                "set system login user {} authentication encrypted-password ",
+                self.login_user()
             )?;
+            crate::ssh::format_encrypted_password(&self.login_salt, &self.login_hash, out)?;
+            writeln!(out)?;
         }
         for iface in self.interfaces.iter().filter(|iface| iface.valid) {
             if iface.disabled {
@@ -933,23 +953,34 @@ impl JunosConfig {
         let login_same = self.login_configured == candidate.login_configured
             && (!self.login_configured
                 || (self.login_user() == candidate.login_user()
-                    && self.login_password() == candidate.login_password()));
+                    && self.login_salt == candidate.login_salt
+                    && self.login_hash == candidate.login_hash));
         if !login_same {
             if self.login_configured {
-                writeln!(
+                write!(
                     out,
-                    "- set system login user {} authentication plain-text-password {}",
-                    self.login_user(),
-                    self.login_password()
+                    "- set system login user {} authentication encrypted-password ",
+                    self.login_user()
                 )?;
+                crate::ssh::format_encrypted_password(
+                    &self.login_salt,
+                    &self.login_hash,
+                    out,
+                )?;
+                writeln!(out)?;
             }
             if candidate.login_configured {
-                writeln!(
+                write!(
                     out,
-                    "+ set system login user {} authentication plain-text-password {}",
-                    candidate.login_user(),
-                    candidate.login_password()
+                    "+ set system login user {} authentication encrypted-password ",
+                    candidate.login_user()
                 )?;
+                crate::ssh::format_encrypted_password(
+                    &candidate.login_salt,
+                    &candidate.login_hash,
+                    out,
+                )?;
+                writeln!(out)?;
             }
         }
         if self.tcp_mss != candidate.tcp_mss {
@@ -2200,6 +2231,14 @@ fn apply_set(cfg: &mut JunosConfig, tokens: &[&str]) -> Result<(), &'static str>
         {
             return cfg.set_login_credentials(tokens[3], tokens[6]);
         }
+        if tokens.len() == 7
+            && tokens[1].eq_ignore_ascii_case("login")
+            && tokens[2].eq_ignore_ascii_case("user")
+            && tokens[4].eq_ignore_ascii_case("authentication")
+            && tokens[5].eq_ignore_ascii_case("encrypted-password")
+        {
+            return cfg.set_login_encrypted(tokens[3], tokens[6]);
+        }
         return Err("unsupported system configuration");
     }
 
@@ -2959,7 +2998,7 @@ fn write_config_path_help(verb: &str, path: &[&str], out: &mut ShellOutput) {
         if path_eq(path, 1, "login") && path.len() == 2 {
             write_help_line(
                 out,
-                "user <username> password <password> | authentication plain-text-password <password>",
+                "user <username> password <password> | authentication plain-text-password <password> | authentication encrypted-password <hash>",
                 "Configure login username and password",
             );
             return;
@@ -2975,6 +3014,11 @@ fn write_config_path_help(verb: &str, path: &[&str], out: &mut ShellOutput) {
                     out,
                     "authentication plain-text-password <password>",
                     "Set login password",
+                );
+                write_help_line(
+                    out,
+                    "authentication encrypted-password <hash>",
+                    "Set encrypted login password",
                 );
                 return;
             }
@@ -4926,7 +4970,6 @@ mod tests {
     fn system_login_password_set_delete_and_help() {
         let mut cfg = JunosConfig::default();
         assert_eq!(cfg.login_user(), "admin");
-        assert_eq!(cfg.login_password(), "l2rt");
         assert!(cfg.login_configured == false);
         assert_eq!(cfg.set_login_credentials("", "secret"), Err("invalid login username"));
         assert_eq!(cfg.set_login_credentials("ops", ""), Err("invalid login password"));
@@ -4944,19 +4987,29 @@ mod tests {
         .unwrap();
         assert!(cfg.login_configured);
         assert_eq!(cfg.login_user(), "ops");
-        assert_eq!(cfg.login_password(), "s3cret");
+        assert_eq!(
+            crate::ssh::hash_password(&cfg.login_salt, b"s3cret"),
+            cfg.login_hash
+        );
 
         let mut hierarchical = String::new();
         cfg.write_hierarchical(&mut hierarchical).unwrap();
-        assert!(hierarchical.contains(
-            "system {\n    host-name l2rt;\n    login {\n        user ops {\n            authentication {\n                plain-text-password s3cret;\n            }\n        }\n    }\n}"
-        ));
+        assert!(!hierarchical.contains("s3cret"));
+        assert!(hierarchical.contains("encrypted-password \"$5$"));
+        assert!(hierarchical.contains("\";"));
 
         let mut set_text = String::new();
         cfg.write_set(&mut set_text).unwrap();
-        assert!(set_text.contains(
-            "set system login user ops authentication plain-text-password s3cret"
-        ));
+        assert!(!set_text.contains("s3cret"));
+        assert!(set_text.contains("set system login user ops authentication encrypted-password $5$"));
+        let encrypted = set_text
+            .lines()
+            .find_map(|line| line.split("encrypted-password ").nth(1))
+            .expect("encrypted password in set output");
+        let (salt, hash) =
+            crate::ssh::parse_encrypted_password(encrypted).expect("valid encrypted password");
+        assert_eq!((salt, hash), (cfg.login_salt, cfg.login_hash));
+        assert_eq!(crate::ssh::hash_password(&salt, b"s3cret"), hash);
 
         let mut changed = cfg;
         apply_set(
@@ -4973,21 +5026,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(changed.login_user(), "netops");
-        assert_eq!(changed.login_password(), "pw456");
+        assert_eq!(
+            crate::ssh::hash_password(&changed.login_salt, b"pw456"),
+            changed.login_hash
+        );
 
         let mut diff = String::new();
         cfg.write_diff(&changed, &mut diff).unwrap();
-        assert!(diff.contains(
-            "- set system login user ops authentication plain-text-password s3cret"
-        ));
-        assert!(diff.contains(
-            "+ set system login user netops authentication plain-text-password pw456"
-        ));
+        assert!(diff.contains("- set system login user ops authentication encrypted-password $5$"));
+        assert!(diff.contains("+ set system login user netops authentication encrypted-password $5$"));
+        assert!(!diff.contains("s3cret"));
+        assert!(!diff.contains("pw456"));
 
         apply_delete(&mut cfg, &["system", "login", "user", "ops"]).unwrap();
         assert!(!cfg.login_configured);
         assert_eq!(cfg.login_user(), "admin");
-        assert_eq!(cfg.login_password(), "l2rt");
 
         apply_set(
             &mut cfg,
@@ -4998,10 +5051,28 @@ mod tests {
         assert!(!cfg.login_configured);
         let mut cleared = String::new();
         changed.write_diff(&cfg, &mut cleared).unwrap();
-        assert!(cleared.contains(
-            "- set system login user netops authentication plain-text-password pw456"
-        ));
+        assert!(cleared.contains("- set system login user netops authentication encrypted-password $5$"));
         assert!(!cleared.contains("+ set system login"));
+
+        let mut unchanged = JunosConfig::default();
+        apply_set(
+            &mut unchanged,
+            &[
+                "system",
+                "login",
+                "user",
+                "ops",
+                "authentication",
+                "encrypted-password",
+                encrypted,
+            ],
+        )
+        .unwrap();
+        assert_eq!((unchanged.login_salt, unchanged.login_hash), (salt, hash));
+        assert_eq!(
+            unchanged.set_login_encrypted("ops", "$5$bad"),
+            Err("invalid encrypted password format")
+        );
 
         let mut shell = JunosShell::new(true);
         let mut ctrl = MockControl::new();
@@ -5021,6 +5092,7 @@ mod tests {
         );
         assert!(out.as_str().contains("password <password>"));
         assert!(out.as_str().contains("authentication plain-text-password"));
+        assert!(out.as_str().contains("authentication encrypted-password"));
         run(&mut shell, "delete system ?", &mut ctrl, &mut out);
         assert!(out.as_str().contains("login"));
     }

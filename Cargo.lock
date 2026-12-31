@@ -309,6 +309,7 @@ version = "0.1.0"
 dependencies = [
  "chacha20",
  "poly1305",
+ "sha2",
  "smoltcp",
  "subtle",
  "sunset",

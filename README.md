@@ -4,16 +4,17 @@
 
 ## 主な機能
 
-- **EtherIP over IPv6 (RFC 3378)**: IPv6 Next Header `97` (`0x61`) と 2 バイトの EtherIP ヘッダ (`0x30 0x00`) による L2 フレームのカプセル化・デカプセル化。
+- **EtherIP over IPv6 (RFC 3378)**: IPv6 Next Header `97` (`0x61`) と 2 バイトの EtherIP ヘッダ (`0x30 0x00`) による L2 フレームのカプセル化・デカプセル化。RA/NDP からのアンダーレイ次ホップ MAC 自動解決および動的 MTU 反映に対応。
+- **IPsec ESP (RFC 4303 + RFC 7634 ChaCha20-Poly1305 AEAD)**: IPv6 Transport Mode ESP（Next Header `50`）による EtherIP トンネルの暗号化・改ざん検知・64-bit リプレイ防止ウィンドウ・平文ダウングレード拒否・`show security ipsec` 統計表示。
 - **VXLAN (IPv4 / IPv6) + 拡張可能な `TunnelRegistry`**: VNI・UDP ポート・トンネル名による検索に対応。新しいトンネルプロトコルを追加できる `L2TunnelCodec` / `TunnelRegistry` 抽象化（最大 16 トンネル）。
-- **O(1) 4-way ハッシュ L2 ブリッジ**: 256 バケット × 4-way の固定長 FDB（最大 1024 エントリ）による高速な MAC 学習・転送・フラッディングとエージング。
-- **IPv6 フラグメンテーション / リアセンブリ (RFC 8200)**: パス MTU に応じた送信フラグメント分割と、`(src, dst, identification)` に基づく受信リアセンブリ（タイムアウト付き）。
-- **TCP MSS クランピング (RFC 6691)**: SYN パケットの TCP MSS オプションを上限値（デフォルト 1360）に書き換え、チェックサムを増分更新。EtherIP/VXLAN カプセル化によるフラグメントやブラックホールを防止。
-- **ロックフリー多コア SMP データプレーン**: ACPI MADT からの CPU 列挙、APIC INIT-SIPI-SIPI による AP 起動、フローハッシュによるワーカー振り分け、SPSC リングキューとワーカー別統計。
-- **smoltcp ベースの TCP/IP スタック**: IPv4/IPv6、TCP、ARP、NDP、LPM ルーティング、ICMP/ICMPv6 Ping を固定長ストレージで提供。
-- **SSH-2.0 サーバー (`sunset` + RustCrypto)**: Curve25519/Ed25519 鍵交換・認証と ChaCha20-Poly1305 暗号化によるシリアル/SSH 共通 CLI。デフォルト認証情報は `admin` / `l2rt`、ポート 22。
-- **Juniper Junos 風 CLI シェル**: Operational Mode と Configuration Mode（候補設定、`set`/`delete`/`edit`/`up`/`top`、`show | display set`、`show | compare`、`commit`、`commit check`、`rollback 0`、`run`）を提供。
-- **再起動をまたぐ設定の永続化**: VirtIO-Blk 設定ディスク（`target/l2rt-config.img`）による設定の保存・復元に対応する設計。
+- **O(1) 4-way ハッシュ L2 ブリッジ (`bridge-domains`)**: 256 バケット × 4-way の固定長 FDB（最大 1024 エントリ）による高速な MAC 学習・転送・フラッディング。物理 NIC（`eth0`, `eth1` 等）とトンネル I/F（`etherip0` 等）を Junos 風 `bridge-domains` で柔軟にブリッジ可能。
+- **IPv6 フラグメンテーション / リアセンブリ (RFC 8200)**: 動的パス MTU に応じた送信フラグメント分割と、64 同時セッション対応の受信リアセンブリ（順不同到着・タイムアウト対応）。
+- **TCP MSS クランピング (RFC 6691)**: SYN パケットの TCP MSS オプションを設定上限値（デフォルト 1360、動的変更可）に書き換え、チェックサムを増分更新。
+- **低レイテンシ・省CPUデータプレーン**: Modern VirtIO 1.0 + Legacy 両対応の VirtIO-Net（256 スロット RX/TX）、EtherIP/ESP の `smoltcp` 完全バイパス、ゼロコピー転送経路、APIC 100µs タイマー＋IDT による Adaptive Polling（アイドル時 `hlt` で低 CPU 使用率を維持）。
+- **smoltcp ベースの管理スタック**: IPv4/IPv6、IPv6 RA/SLAAC 自動アドレス設定、TCP、ARP、NDP、LPM ルーティング、ICMP/ICMPv6 Ping を固定長ストレージで提供。
+- **SSH-2.0 サーバー (`sunset` + RustCrypto)**: Curve25519/Ed25519 鍵交換・ChaCha20-Poly1305 暗号化、切断後の即時再接続対応、ソルト付き SHA-256（`$5$`）暗号化パスワード認証（デフォルト `admin` / `l2rt`、ポート 22）。
+- **Juniper Junos 風 CLI シェル**: Operational Mode / Configuration Mode、十字キー（履歴・行中編集・Home/End・Ctrl-A/E）、文脈依存の `?` ヘルプ、`show | display set` / `compare` / `commit` / `rollback 0` をシリアル・SSH 共通で提供。
+- **再起動をまたぐ設定の永続化**: VirtIO-Blk 設定ディスクによる CRC32 付き設定保存・復元（Proxmox VE / QEMU 対応）。
 - **UEFI ブート可能 ISO + GitHub Actions**: `scripts/build-iso.sh` によるハイブリッド UEFI ISO の生成と、CI でのテスト・セルフテスト ISO の QEMU/OVMF 起動検証・GitHub Release 公開。
 
 ## クイックスタート
@@ -71,6 +72,7 @@ FEATURES=interactive ./scripts/build-iso.sh
 │   │       ├── types.rs           # MAC/IPv6/PortId/PacketBuf など基本型
 │   │       ├── checksum.rs        # IPv4/TCP/UDP/ICMP チェックサム
 │   │       ├── etherip.rs         # EtherIP over IPv6
+│   │       ├── ipsec.rs           # IPsec ESP (RFC 4303 / RFC 7634 ChaCha20-Poly1305)
 │   │       ├── vxlan.rs           # VXLAN (IPv4/IPv6)
 │   │       ├── tunnel.rs          # L2TunnelCodec / TunnelRegistry
 │   │       ├── bridge.rs          # O(1) 4-way ハッシュ L2 ブリッジ
@@ -89,8 +91,10 @@ FEATURES=interactive ./scripts/build-iso.sh
 │           ├── main.rs            # efi_main・起動シーケンス・セルフテスト
 │           ├── uefi.rs            # UEFI System Table/RSDP/ExitBootServices
 │           ├── acpi.rs            # RSDP/XSDT/MADT 解析
-│           ├── pci.rs             # PCI コンフィグ空間スキャン
-│           ├── virtio_net.rs      # VirtIO-Net レガシードライバ
+│           ├── pci.rs             # PCI マルチバスコンフィグ空間スキャン
+│           ├── virtio_net.rs      # VirtIO-Net (Modern 1.0 + Legacy, 256スロット)
+│           ├── storage.rs         # VirtIO-Blk 永続設定ディスクドライバ
+│           ├── idt.rs             # 最小 IDT・APIC タイマー/IPI 起床ハンドラ
 │           ├── smp.rs             # AP トランポリン・マルチコア実行
 │           ├── router_ctl.rs      # ルーター制御・対話ループ・SSH 統合
 │           ├── ssh_client.rs      # セルフテスト用 SSH クライアント

@@ -238,6 +238,38 @@ qemu-system-x86_64 \
 
 ---
 
+### 2.5 Proxmox VE での実行と設定の永続化
+
+Proxmox VE 上で `l2rt`（`FEATURES=interactive` ISO 等）を運用し、再起動後も設定を保持するための構成手順です。
+
+#### VM 推奨設定（Proxmox VE）
+- **BIOS**: `OVMF (UEFI)`（Secure Boot 無効 / Pre-Enroll keys オフ）
+- **Machine**: `q35`（推奨）または `i440fx`。`storage.rs` は Modern VirtIO 1.0 PCI MMIO（Legacy フォールバック付き）に対応しているため、`q35` でも `VirtIO Block` をそのまま利用できます。
+- **NIC**: `VirtIO (paravirtualized)` を必要枚数追加（例: `net0` = アンダーレイ WAN / RA 管理用 `eth0`、`net1` = L2 ブリッジ用 `eth1`）。実 VirtIO MAC アドレスが自動検出されます。
+- **Serial Port**: `serial0` を追加（`qm terminal <VMID>` でシリアルコンソール接続可能）
+
+#### 永続設定ディスクの追加手順
+`l2rt` は **VirtIO-Blk (`virtio0` 等) の生ディスク先頭セクタ（Sector 0 から 16 KiB）** に、`L2RT` マジック＋CRC32 チェックサム＋`set ...` 設定テキストを直接書き込みます。
+
+1. **ブート用 ISO / EFI ディスクとは別に**、設定保存専用の VirtIO Block ディスクを追加します。
+   - **Web GUI**: VM → `Hardware` → `Add` → `Hard Disk` → Bus/Device: **`VirtIO Block`**（`virtio0` 等）、サイズ: 最小（例: `1 GiB`、`Discard` オフ）。※ **`SCSI` / `SATA` / `IDE` は非対応**です。
+   - **Proxmox シェル（軽量な 1 MiB raw イメージを割り当てる場合）**:
+     ```bash
+     # 例: VMID=100、local-lvm またはディレクトリストレージに小さな VirtIO-Blk ディスクを追加
+     qm set 100 --virtio0 local-lvm:1
+     ```
+2. VM を起動し、起動ログに VirtIO-Blk 認識ログが出ることを確認します。
+3. CLI で設定して `commit` を実行すると、以下のように表示されディスクへ即座に保存されます。
+   ```text
+   commit complete
+   [persist] configuration saved to disk (XXX bytes)
+   ```
+4. 再起動時、起動直後に CRC32 検証付きで自動復元され、インターフェース・`etherip0`・`bridge-domains`・`security ipsec`・暗号化済みログインパスワードがすべて自動適用されます。
+
+> **補足（`q35` マシンタイプの場合）**: `storage.rs`（VirtIO-Blk ドライバ）は Modern VirtIO 1.0 PCI MMIO を優先して使用し、利用できない場合は Legacy I/O BAR0 にフォールバックします。そのため `q35` 環境でも `VirtIO Block` はネイティブに動作し、`i440fx` へ変更する必要はありません（`disable-legacy=on` やホスト側キューサイズが 256 を超える構成にも対応します）。
+
+---
+
 ## 3. Juniper Junos 風 CLI リファレンス
 
 ### 3.1 モードとプロンプト
@@ -358,27 +390,64 @@ Tunnel port 1
 
 ### 3.4 設定ステートメント一覧
 
-#### システム
+#### システム・ログイン（暗号化パスワード）
 
 ```text
 set system host-name <name>
 delete system host-name
+
+set system login user <username> password <plaintext>
+set system login user <username> authentication plain-text-password <plaintext>
+set system login user <username> authentication encrypted-password <$5$salt$hash>
+delete system login [user <username>]
 ```
 
-- `<name>` は 1〜32 バイト。`delete` するとデフォルトの `l2rt` に戻ります。
+- ホスト名・ユーザー名・パスワードは 1〜32 バイト。`delete system host-name` で `l2rt`、`delete system login` でデフォルト（`admin` / `l2rt`）に戻ります。
+- `password` / `plain-text-password` で入力したパスワードは**即座に 256 ラウンドのソルト付き SHA-256（`$5$<16桁hex>$<64桁hex>`）へハッシュ化**され、平文はメモリ上の設定・`show configuration`・永続ディスクのいずれにも残りません。
 
-#### インターフェースアドレス
+#### インターフェースアドレス・RA・有効/無効
 
 ```text
 set interfaces <ifname> unit 0 family inet address <ipv4>/<prefix>
 set interfaces <ifname> unit 0 family inet6 address <ipv6>/<prefix>
-delete interfaces <ifname> [unit 0 family inet|inet6 address]
+set interfaces <ifname> unit 0 family inet6 autoconf
+set interfaces <ifname> disable
+delete interfaces <ifname> [unit 0 family inet|inet6 address|autoconf]
+delete interfaces <ifname> disable
 delete interfaces <ifname>
 ```
 
-- 1 インターフェースにつき IPv4 と IPv6 をそれぞれ 1 つ設定可能。
-- `delete interfaces <ifname>` はインターフェース全体（同じ名前のトンネル設定も含む）を削除します。
-- `delete interfaces <ifname> unit 0 family inet address` は IPv4 のみ削除、`inet6` は IPv6 のみ削除します。
+- `autoconf`（または `ra`）を設定すると、IPv6 Router Advertisement（SLAAC）による自動アドレス・デフォルトルーター学習を有効化します。
+- 物理 NIC は実検出されたもののみ `show interfaces` に表示され、設定状態は `[enabled]` / `[disabled]` / `[unconfigured]` で明示されます（ブリッジ所属 NIC も `[enabled]` になります）。
+
+#### ブリッジドメイン (`bridge-domains`)
+
+```text
+set bridge-domains <bd-name> interface <ifname>
+delete bridge-domains <bd-name> [interface <ifname>]
+```
+
+- 最大 4 ドメイン、各ドメイン最大 8 メンバー（物理 NIC `eth0` / `eth1` 等とトンネル I/F `etherip0` 等の混在可）。
+- 例: `eth1` と `etherip0` をブリッジし、`eth0` を IPv6 アンダーレイとする構成:
+  ```text
+  set bridge-domains br0 interface eth1
+  set bridge-domains br0 interface etherip0
+  ```
+
+#### IPsec ESP (`security ipsec`)
+
+```text
+set security ipsec tunnel <tunnel-name> spi <u32-or-0xhex>
+set security ipsec tunnel <tunnel-name> spi-in <u32-or-0xhex>
+set security ipsec tunnel <tunnel-name> spi-out <u32-or-0xhex>
+set security ipsec tunnel <tunnel-name> key <64-hex-chars>
+set security ipsec tunnel <tunnel-name> salt <8-hex-chars>
+delete security ipsec [tunnel <tunnel-name>]
+```
+
+- **暗号方式**: RFC 4303 IPv6 Transport Mode ESP（Next Header `50`）＋ RFC 7634 `ENCR_CHACHA20_POLY1305`（256-bit 鍵 + 32-bit ソルト + 128-bit Poly1305 タグ + 64-bit リプレイ防止ウィンドウ）。
+- IPsec 有効時は同一トンネル宛ての平文 EtherIP パケットを自動拒否します（ダウングレード防止）。
+- 運用確認は Operational Mode で `show security ipsec` を実行します（SPI、送受信数、`auth_failures`、`replay_drops` を表示）。
 
 #### トンネル
 
@@ -429,7 +498,7 @@ delete security flow tcp-mss all-tcp mss
 
 - `<n>` は 0 以外の `u16`。デフォルトは `1360`。
 - `delete security flow tcp-mss ...` でデフォルト `1360` に戻ります。
-- カーネルのデータプレーン設定では `max_mss = 1360`、トンネル MTU は `1280` です。
+- `commit` 時に `tcp-mss` およびトンネルの `mtu`（例: `mtu 1500`）はデータプレーンへ動的に反映されます。IPsec 併用時は ESP オーバーヘッド（最大 37B）を考慮し `mtu 1500`・`mss 1320` 程度を推奨します。
 
 ### 3.5 設定容量とデフォルト値
 
@@ -437,14 +506,19 @@ delete security flow tcp-mss all-tcp mss
 |---|---|
 | インターフェース設定数 | 最大 8 (`MAX_JUNOS_INTERFACES`) |
 | トンネル設定数 | 最大 8 (`MAX_JUNOS_TUNNELS`) |
+| ブリッジドメイン数 | 最大 4（各最大 8 メンバー） |
 | IPv4 静的ルート数 | 最大 32 (`MAX_JUNOS_STATIC_V4`) |
 | IPv6 静的ルート数 | 最大 32 (`MAX_JUNOS_STATIC_V6`) |
+| IPv6 フラグメント同時再構築数 | 64 (`MAX_REASSEMBLY_SESSIONS`) |
+| VirtIO-Net RX/TX リングスロット | 各 256 (`RX_SLOT_COUNT` / `TX_SLOT_COUNT`) |
 | 名前の最大長（ホスト名/インターフェース/トンネル） | 32 バイト |
 | デフォルトホスト名 | `l2rt` |
+| デフォルトログイン | `admin` / `l2rt`（変更後は `$5$` ソルト付き SHA-256 保存） |
 | デフォルト TCP MSS | `1360` |
-| EtherIP デフォルト MTU | `1280` |
+| EtherIP デフォルト MTU | `1280`（`mtu 1500` 指定で通常 TCP の断片化を回避可能） |
 | VXLAN デフォルト MTU | `1500` |
 | VXLAN デフォルトポート | `4789` |
+| IPsec 暗号方式 | `chacha20-poly1305` (RFC 7634) |
 
 ---
 

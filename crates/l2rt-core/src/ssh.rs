@@ -8,6 +8,7 @@
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use sha2::{Digest, Sha256};
 use sunset::ed25519_dalek::SigningKey;
 use sunset::{
     ChanData, ChanFail, ChanHandle, Event, Runner, ServEvent, Server, SignKey,
@@ -26,6 +27,107 @@ pub enum SshError {
     InvalidKey,
 }
 
+/// Length of the per-user password salt in bytes.
+pub const PASSWORD_SALT_LEN: usize = 8;
+/// Length of the SHA-256 password hash in bytes.
+pub const PASSWORD_HASH_LEN: usize = 32;
+
+/// Derive a password hash from `salt` and `password`.
+///
+/// Computes `SHA256("l2rt-pw-v1:" || salt || ":" || password)` followed by
+/// 256 rounds of `h = SHA256(h || salt)`.
+pub fn hash_password(salt: &[u8; PASSWORD_SALT_LEN], password: &[u8]) -> [u8; PASSWORD_HASH_LEN] {
+    let mut init = Sha256::new();
+    init.update(b"l2rt-pw-v1:");
+    init.update(salt);
+    init.update(b":");
+    init.update(password);
+    let digest = init.finalize();
+    let mut h = [0u8; PASSWORD_HASH_LEN];
+    h.copy_from_slice(&digest);
+
+    for _ in 0..256 {
+        let mut round = Sha256::new();
+        round.update(h);
+        round.update(salt);
+        let digest = round.finalize();
+        h.copy_from_slice(&digest);
+    }
+    h
+}
+
+/// Derive a deterministic 8-byte salt from a username and password.
+pub fn derive_salt(user: &[u8], password: &[u8]) -> [u8; PASSWORD_SALT_LEN] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"l2rt-salt-v1:");
+    hasher.update(user);
+    hasher.update(b":");
+    hasher.update(password);
+    let digest = hasher.finalize();
+    let mut salt = [0u8; PASSWORD_SALT_LEN];
+    salt.copy_from_slice(&digest[..PASSWORD_SALT_LEN]);
+    salt
+}
+
+/// Format a salt and hash as `$5$<16-hex-salt>$<64-hex-hash>`.
+pub fn format_encrypted_password(
+    salt: &[u8; PASSWORD_SALT_LEN],
+    hash: &[u8; PASSWORD_HASH_LEN],
+    out: &mut dyn core::fmt::Write,
+) -> core::fmt::Result {
+    out.write_str("$5$")?;
+    for &byte in salt {
+        write!(out, "{:02x}", byte)?;
+    }
+    out.write_str("$")?;
+    for &byte in hash {
+        write!(out, "{:02x}", byte)?;
+    }
+    Ok(())
+}
+
+fn decode_hex_into<const N: usize>(hex: &str) -> Option<[u8; N]> {
+    if hex.len() != N * 2 {
+        return None;
+    }
+    let bytes = hex.as_bytes();
+    let mut out = [0u8; N];
+    for i in 0..N {
+        let hi = hex_nibble(bytes[i * 2])?;
+        let lo = hex_nibble(bytes[i * 2 + 1])?;
+        out[i] = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Parse `$5$<16-hex-salt>$<64-hex-hash>`, optionally surrounded by quotes.
+pub fn parse_encrypted_password(
+    s: &str,
+) -> Option<([u8; PASSWORD_SALT_LEN], [u8; PASSWORD_HASH_LEN])> {
+    let s = if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        &s[1..s.len() - 1]
+    } else {
+        s
+    };
+    let rest = s.strip_prefix("$5$")?;
+    let (salt_hex, hash_hex) = rest.split_once('$')?;
+    if hash_hex.contains('$') {
+        return None;
+    }
+    let salt = decode_hex_into::<PASSWORD_SALT_LEN>(salt_hex)?;
+    let hash = decode_hex_into::<PASSWORD_HASH_LEN>(hash_hex)?;
+    Some((salt, hash))
+}
+
 /// Configuration for [`SshServerSession`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SshServerConfig {
@@ -33,6 +135,9 @@ pub struct SshServerConfig {
     pub username_len: usize,
     pub password: [u8; 32],
     pub password_len: usize,
+    pub password_hashed: bool,
+    pub password_salt: [u8; PASSWORD_SALT_LEN],
+    pub password_hash: [u8; PASSWORD_HASH_LEN],
     pub host_key_seed: [u8; 32],
 }
 
@@ -68,6 +173,9 @@ impl SshServerConfig {
             username_len: DEFAULT_USERNAME.len(),
             password,
             password_len: DEFAULT_PASSWORD.len(),
+            password_hashed: false,
+            password_salt: [0u8; PASSWORD_SALT_LEN],
+            password_hash: [0u8; PASSWORD_HASH_LEN],
             host_key_seed: DEFAULT_HOST_KEY_SEED,
         }
     }
@@ -104,6 +212,22 @@ impl SshServerConfig {
         Self::with_credentials(username, password)
     }
 
+    /// Build a configuration that authenticates using a salted password hash.
+    pub fn with_password_hash(
+        username: impl AsRef<[u8]>,
+        salt: [u8; PASSWORD_SALT_LEN],
+        hash: [u8; PASSWORD_HASH_LEN],
+    ) -> Result<Self, SshError> {
+        let mut config = Self::default_config();
+        config.set_username(username.as_ref())?;
+        config.password.fill(0);
+        config.password_len = 0;
+        config.password_hashed = true;
+        config.password_salt = salt;
+        config.password_hash = hash;
+        Ok(config)
+    }
+
     fn set_username(&mut self, username: &[u8]) -> Result<(), SshError> {
         if username.len() > self.username.len() {
             return Err(SshError::BufferFull);
@@ -126,7 +250,7 @@ impl SshServerConfig {
 
     fn valid_lengths(&self) -> bool {
         self.username_len <= self.username.len()
-            && self.password_len <= self.password.len()
+            && (self.password_hashed || self.password_len <= self.password.len())
     }
 }
 
@@ -347,9 +471,17 @@ impl SshServerSession {
                         let password_ok = auth
                             .password()
                             .map(|p| {
-                                let expected =
-                                    &config.password[..config.password_len.min(32)];
-                                ct_eq(p.as_bytes(), expected)
+                                if config.password_hashed {
+                                    let cand = hash_password(
+                                        &config.password_salt,
+                                        p.as_bytes(),
+                                    );
+                                    constant_time_eq(&cand, &config.password_hash)
+                                } else {
+                                    let expected =
+                                        &config.password[..config.password_len.min(32)];
+                                    constant_time_eq(p.as_bytes(), expected)
+                                }
                             })
                             .unwrap_or(false);
 
@@ -582,15 +714,16 @@ impl SshServerSession {
     }
 }
 
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    let mut diff = a.len() ^ b.len();
-    let max_len = a.len().max(b.len());
-    for i in 0..max_len {
-        let x = a.get(i).copied().unwrap_or(0);
-        let y = b.get(i).copied().unwrap_or(0);
-        diff |= usize::from(x ^ y);
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
     }
-    diff == 0
+    use subtle::ConstantTimeEq;
+    bool::from(a.ct_eq(b))
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    constant_time_eq(a, b)
 }
 
 fn map_sunset_error(error: sunset::Error) -> SshError {
@@ -892,6 +1025,56 @@ mod tests {
     }
 
     #[test]
+    fn hashed_password_config_accepts_match_and_rejects_wrong() {
+        let salt = derive_salt(b"admin", b"hashed-secret");
+        let hash = hash_password(&salt, b"hashed-secret");
+        let config = SshServerConfig::with_password_hash("admin", salt, hash).unwrap();
+        assert!(config.valid_lengths());
+        assert_eq!(config.password_len, 0);
+
+        let mut server = SshServerSession::new(config).unwrap();
+        let mut client_in = [0u8; 8192];
+        let mut client_out = [0u8; 8192];
+        let mut client = Runner::new_client(&mut client_in, &mut client_out);
+        let mut state = ClientState::new("admin", "hashed-secret");
+        let mut c2s = [0u8; 8192];
+        let mut s2c = [0u8; 8192];
+        for _ in 0..400 {
+            pump_once(&mut client, &mut state, &mut server, &mut c2s, &mut s2c);
+            assert!(state.error.is_none(), "client error: {:?}", state.error);
+            if state.authenticated && server.is_authenticated() {
+                break;
+            }
+        }
+        assert!(state.authenticated);
+        assert!(server.is_authenticated());
+
+        let wrong_config =
+            SshServerConfig::with_password_hash("admin", salt, hash).unwrap();
+        let mut wrong_server = SshServerSession::new(wrong_config).unwrap();
+        let mut wrong_in = [0u8; 8192];
+        let mut wrong_out = [0u8; 8192];
+        let mut wrong_client = Runner::new_client(&mut wrong_in, &mut wrong_out);
+        let mut wrong_state = ClientState::new("admin", "hashed-secret-wrong");
+        wrong_state.max_password_attempts = 1;
+        for _ in 0..400 {
+            pump_once(
+                &mut wrong_client,
+                &mut wrong_state,
+                &mut wrong_server,
+                &mut c2s,
+                &mut s2c,
+            );
+            if wrong_state.password_rejected || wrong_state.error.is_some() {
+                break;
+            }
+        }
+        assert!(wrong_state.password_rejected);
+        assert!(!wrong_state.authenticated);
+        assert!(!wrong_server.is_authenticated());
+    }
+
+    #[test]
     fn full_handshake_and_shell_exchange() {
         let config = SshServerConfig::with_credentials(b"admin", b"l2rt").unwrap();
         let mut server = SshServerSession::new(config).unwrap();
@@ -1094,6 +1277,31 @@ mod tests {
         assert_eq!(ring.pop(&mut out), 8);
         assert_eq!(&out, b"efghijkl");
         assert_eq!(ring.pop(&mut out), 0);
+    }
+
+    #[test]
+    fn password_hash_config_and_format_roundtrip() {
+        let salt = derive_salt(b"ops", b"correct-horse");
+        let hash = hash_password(&salt, b"correct-horse");
+        let config = SshServerConfig::with_password_hash("ops", salt, hash).unwrap();
+        assert!(config.password_hashed);
+        assert_eq!(config.password_len, 0);
+        assert_eq!(config.password, [0u8; 32]);
+        assert_eq!(config.password_salt, salt);
+        assert_eq!(config.password_hash, hash);
+        assert_ne!(
+            hash_password(&config.password_salt, b"wrong-horse"),
+            config.password_hash
+        );
+
+        let mut encoded = String::new();
+        format_encrypted_password(&salt, &hash, &mut encoded).unwrap();
+        assert!(encoded.starts_with("$5$"));
+        assert_eq!(encoded.len(), 3 + 16 + 1 + 64);
+        assert_eq!(parse_encrypted_password(&encoded), Some((salt, hash)));
+        let quoted = format!("\"{}\"", encoded);
+        assert_eq!(parse_encrypted_password(&quoted), Some((salt, hash)));
+        assert_eq!(parse_encrypted_password("$5$nothex"), None);
     }
 
     #[test]

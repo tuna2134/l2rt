@@ -1,4 +1,5 @@
-//! Minimal legacy VirtIO-Blk PCI driver and persistent config storage backend.
+//! Minimal VirtIO-Blk PCI driver (Modern VirtIO 1.0 with legacy fallback) and
+//! persistent config storage backend.
 
 use core::cell::UnsafeCell;
 use core::ptr;
@@ -28,9 +29,31 @@ const LEGACY_QUEUE_NOTIFY: u16 = 0x10;
 const LEGACY_DEVICE_STATUS: u16 = 0x12;
 const LEGACY_CONFIG_CAPACITY: u16 = 0x14;
 
+const VIRTIO_PCI_CAP_ID: u8 = 0x09;
+const VIRTIO_PCI_CAP_COMMON_CFG: u8 = 1;
+const VIRTIO_PCI_CAP_NOTIFY_CFG: u8 = 2;
+const VIRTIO_PCI_CAP_DEVICE_CFG: u8 = 4;
+
+const COMMON_DFSELECT: u64 = 0x00;
+const COMMON_DF: u64 = 0x04;
+const COMMON_GFSELECT: u64 = 0x08;
+const COMMON_GF: u64 = 0x0C;
+const COMMON_MSIX_CONFIG: u64 = 0x10;
+const COMMON_STATUS: u64 = 0x14;
+const COMMON_Q_SELECT: u64 = 0x16;
+const COMMON_Q_SIZE: u64 = 0x18;
+const COMMON_Q_MSIX_VECTOR: u64 = 0x1A;
+const COMMON_Q_ENABLE: u64 = 0x1C;
+const COMMON_Q_NOTIFY_OFF: u64 = 0x1E;
+const COMMON_Q_DESC: u64 = 0x20;
+const COMMON_Q_DRIVER: u64 = 0x28;
+const COMMON_Q_DEVICE: u64 = 0x30;
+
 const VIRTIO_STATUS_ACKNOWLEDGE: u8 = 1;
 const VIRTIO_STATUS_DRIVER: u8 = 2;
 const VIRTIO_STATUS_DRIVER_OK: u8 = 4;
+const VIRTIO_STATUS_FEATURES_OK: u8 = 8;
+const VIRTIO_MSI_NO_VECTOR: u16 = 0xFFFF;
 
 const VIRTQ_DESC_F_NEXT: u16 = 1;
 const VIRTQ_DESC_F_WRITE: u16 = 2;
@@ -104,7 +127,9 @@ static BLK_DMA: AlignedBlkDma = AlignedBlkDma(UnsafeCell::new(BlkDma::new()));
 #[derive(Clone, Copy)]
 struct BlkState {
     present: bool,
+    is_modern: bool,
     io_base: u16,
+    notify_addr: u64,
     queue_size: usize,
     capacity_sectors: u64,
 }
@@ -113,10 +138,73 @@ impl BlkState {
     const fn empty() -> Self {
         Self {
             present: false,
+            is_modern: false,
             io_base: 0,
+            notify_addr: 0,
             queue_size: 0,
             capacity_sectors: 0,
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ModernCaps {
+    common_cfg: u64,
+    notify_base: u64,
+    notify_off_multiplier: u32,
+    device_cfg: u64,
+}
+
+fn find_modern_caps(device: &PciDevice) -> Option<ModernCaps> {
+    let status = pci::read_u32(device.bus, device.device, device.function, 0x04) >> 16;
+    if (status & 0x10) == 0 {
+        return None;
+    }
+    let mut ptr = (pci::read_u32(device.bus, device.device, device.function, 0x34) & 0xFC) as u8;
+    let mut common_cfg = 0u64;
+    let mut notify_base = 0u64;
+    let mut notify_off_multiplier = 0u32;
+    let mut device_cfg = 0u64;
+
+    for _ in 0..48 {
+        if ptr == 0 || ptr < 0x40 {
+            break;
+        }
+        let hdr = pci::read_u32(device.bus, device.device, device.function, ptr);
+        let cap_id = (hdr & 0xFF) as u8;
+        let next = ((hdr >> 8) & 0xFC) as u8;
+        if cap_id == VIRTIO_PCI_CAP_ID {
+            let cfg_type = ((hdr >> 24) & 0xFF) as u8;
+            let bar = (pci::read_u32(device.bus, device.device, device.function, ptr + 4) & 0xFF)
+                as u8;
+            let offset =
+                pci::read_u32(device.bus, device.device, device.function, ptr + 8) as u64;
+            if let Some(bar_addr) = pci::read_bar_mmio(device, bar) {
+                let mmio_addr = bar_addr + offset;
+                match cfg_type {
+                    VIRTIO_PCI_CAP_COMMON_CFG => common_cfg = mmio_addr,
+                    VIRTIO_PCI_CAP_NOTIFY_CFG => {
+                        notify_base = mmio_addr;
+                        notify_off_multiplier =
+                            pci::read_u32(device.bus, device.device, device.function, ptr + 16);
+                    }
+                    VIRTIO_PCI_CAP_DEVICE_CFG => device_cfg = mmio_addr,
+                    _ => {}
+                }
+            }
+        }
+        ptr = next;
+    }
+
+    if common_cfg != 0 && notify_base != 0 && device_cfg != 0 {
+        Some(ModernCaps {
+            common_cfg,
+            notify_base,
+            notify_off_multiplier,
+            device_cfg,
+        })
+    } else {
+        None
     }
 }
 
@@ -145,10 +233,24 @@ pub fn init_device(device: &PciDevice) -> bool {
         return false;
     }
 
-    // Legacy virtio exposes an I/O BAR as BAR0 (bit 0 set).
-    if (device.bar0 & 1) == 0 {
-        return false;
+    // Prefer VirtIO 1.0 modern transport whenever capability structures are
+    // available, including transitional devices. Modern transport supports
+    // 64-bit queue addresses and lets the driver shrink oversized host queues.
+    if let Some(caps) = find_modern_caps(device) {
+        if init_modern_device(device, caps) {
+            return true;
+        }
     }
+
+    // Legacy virtio exposes an I/O BAR as BAR0 (bit 0 set).
+    if (device.bar0 & 1) != 0 && (device.bar0 & !0x3) != 0 {
+        return init_legacy_device(device);
+    }
+
+    false
+}
+
+fn init_legacy_device(device: &PciDevice) -> bool {
     let io_base = (device.bar0 & !0x3) as u16;
     if io_base == 0 {
         return false;
@@ -203,9 +305,161 @@ pub fn init_device(device: &PciDevice) -> bool {
 
     let mut state = BLK_STATE.lock();
     state.present = true;
+    state.is_modern = false;
     state.io_base = io_base;
+    state.notify_addr = 0;
     state.queue_size = queue_size;
     state.capacity_sectors = capacity_sectors;
+    true
+}
+
+#[inline]
+fn mmio_write_u8(addr: u64, value: u8) {
+    unsafe {
+        ptr::write_volatile(addr as *mut u8, value);
+    }
+}
+
+#[inline]
+fn mmio_read_u8(addr: u64) -> u8 {
+    unsafe { ptr::read_volatile(addr as *const u8) }
+}
+
+#[inline]
+fn mmio_write_u16(addr: u64, value: u16) {
+    unsafe {
+        ptr::write_volatile(addr as *mut u16, value);
+    }
+}
+
+#[inline]
+fn mmio_read_u16(addr: u64) -> u16 {
+    unsafe { ptr::read_volatile(addr as *const u16) }
+}
+
+#[inline]
+fn mmio_write_u32(addr: u64, value: u32) {
+    unsafe {
+        ptr::write_volatile(addr as *mut u32, value);
+    }
+}
+
+#[inline]
+fn mmio_read_u32(addr: u64) -> u32 {
+    unsafe { ptr::read_volatile(addr as *const u32) }
+}
+
+#[inline]
+fn mmio_write_u64(addr: u64, value: u64) {
+    // VirtIO 1.0 Section 4.1.3.1: split 64-bit common-cfg writes into two
+    // 32-bit writes (low then high) for maximum hypervisor compatibility.
+    mmio_write_u32(addr, value as u32);
+    mmio_write_u32(addr + 4, (value >> 32) as u32);
+}
+
+fn init_modern_device(device: &PciDevice, caps: ModernCaps) -> bool {
+    pci::enable_mem_and_bus_master(device);
+
+    let _io_guard = BLK_IO_LOCK.lock();
+
+    let common = caps.common_cfg;
+
+    // Reset the device and wait for it to reach zero.
+    mmio_write_u8(common + COMMON_STATUS, 0);
+    let mut spins = 0u64;
+    while mmio_read_u8(common + COMMON_STATUS) != 0 && spins < RESET_TIMEOUT_SPINS {
+        core::hint::spin_loop();
+        spins += 1;
+    }
+    if mmio_read_u8(common + COMMON_STATUS) != 0 {
+        return false;
+    }
+
+    // We do not use MSI-X; explicitly disable configuration interrupts.
+    mmio_write_u16(common + COMMON_MSIX_CONFIG, VIRTIO_MSI_NO_VECTOR);
+
+    mmio_write_u8(
+        common + COMMON_STATUS,
+        VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER,
+    );
+
+    // Feature negotiation: require VIRTIO_F_VERSION_1.
+    mmio_write_u32(common + COMMON_DFSELECT, 1);
+    let f1 = mmio_read_u32(common + COMMON_DF);
+    if (f1 & 1) == 0 {
+        return false;
+    }
+    mmio_write_u32(common + COMMON_GFSELECT, 0);
+    mmio_write_u32(common + COMMON_GF, 0);
+    mmio_write_u32(common + COMMON_GFSELECT, 1);
+    mmio_write_u32(common + COMMON_GF, 1);
+
+    mmio_write_u8(
+        common + COMMON_STATUS,
+        VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK,
+    );
+    let status = mmio_read_u8(common + COMMON_STATUS);
+    if (status & VIRTIO_STATUS_FEATURES_OK) == 0 {
+        return false;
+    }
+
+    // Modern device config space carries a 64-bit sector capacity at +0.
+    let capacity_lo = mmio_read_u32(caps.device_cfg) as u64;
+    let capacity_hi = mmio_read_u32(caps.device_cfg + 4) as u64;
+    let capacity_sectors = capacity_lo | (capacity_hi << 32);
+
+    // Queue 0 is the sole request queue for this minimal driver.
+    mmio_write_u16(common + COMMON_Q_SELECT, 0);
+    mmio_write_u16(common + COMMON_Q_MSIX_VECTOR, VIRTIO_MSI_NO_VECTOR);
+    let qsize = mmio_read_u16(common + COMMON_Q_SIZE) as usize;
+    if qsize == 0 {
+        return false;
+    }
+    let used_qsize = qsize.min(VIRTQ_SIZE);
+    mmio_write_u16(common + COMMON_Q_SIZE, used_qsize as u16);
+
+    let dma = unsafe { &mut *BLK_DMA.0.get() };
+    dma.reset_ring();
+
+    if used_offset(used_qsize) + 4 + 8 * used_qsize + 2 > RING_BYTES {
+        return false;
+    }
+    let ring_base = dma.ring.as_mut_ptr() as u64;
+    let desc_addr = ring_base;
+    let avail_addr = ring_base + avail_offset(used_qsize) as u64;
+    let used_addr = ring_base + used_offset(used_qsize) as u64;
+    mmio_write_u64(common + COMMON_Q_DESC, desc_addr);
+    mmio_write_u64(common + COMMON_Q_DRIVER, avail_addr);
+    mmio_write_u64(common + COMMON_Q_DEVICE, used_addr);
+
+    let notify_off = mmio_read_u16(common + COMMON_Q_NOTIFY_OFF);
+    let notify_addr =
+        caps.notify_base + (notify_off as u64) * (caps.notify_off_multiplier as u64);
+    mmio_write_u16(common + COMMON_Q_ENABLE, 1);
+
+    mmio_write_u8(
+        common + COMMON_STATUS,
+        VIRTIO_STATUS_ACKNOWLEDGE
+            | VIRTIO_STATUS_DRIVER
+            | VIRTIO_STATUS_FEATURES_OK
+            | VIRTIO_STATUS_DRIVER_OK,
+    );
+
+    let mut state = BLK_STATE.lock();
+    state.present = true;
+    state.is_modern = true;
+    state.io_base = 0;
+    state.notify_addr = notify_addr;
+    state.queue_size = used_qsize;
+    state.capacity_sectors = capacity_sectors;
+    drop(state);
+
+    crate::serial_println!(
+        "[storage] initialized VirtIO-Blk in modern VirtIO 1.0 mode (qsize={}, sectors={})",
+        used_qsize,
+        capacity_sectors
+    );
+
     true
 }
 
@@ -324,7 +578,13 @@ fn submit_sector(sector: u64, buf: SectorIo<'_>) -> bool {
         ptr::write_volatile(avail_idx_ptr, avail_idx.wrapping_add(1));
     }
     fence(Ordering::SeqCst);
-    outw(io_base + LEGACY_QUEUE_NOTIFY, 0);
+    if state.is_modern {
+        unsafe {
+            ptr::write_volatile(state.notify_addr as *mut u16, 0u16);
+        }
+    } else {
+        outw(io_base + LEGACY_QUEUE_NOTIFY, 0);
+    }
 
     let mut spins = 0u64;
     let mut used_after = used_before;
