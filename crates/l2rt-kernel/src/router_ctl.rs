@@ -11,6 +11,9 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use l2rt_core::bridge::FdbEntry;
 use l2rt_core::etherip::{self, EtherIpTunnelConfig};
+use l2rt_core::ipsec::EspSaConfig;
+#[cfg(feature = "interactive")]
+use l2rt_core::ipsec::IPPROTO_ESP;
 use l2rt_core::junos::{
     BridgeDomainStanza, InterfaceConfig, JunosConfig, JunosShell, TunnelKind, TunnelStanza,
 };
@@ -26,8 +29,8 @@ use l2rt_core::routing::{
     ArpEntry, Ipv4Addr, Ipv4Cidr, Ipv6Cidr, NdpEntry, RouteV4, RouteV6,
 };
 use l2rt_core::shell::{
-    InterfaceInfo, InterfaceState, LineEditor, LineEvent, RouterControl, RouterShell,
-    ShellAction, ShellOutput, SystemStatus, SHELL_LINE_CAPACITY,
+    InterfaceInfo, InterfaceState, IpsecStatusInfo, LineEditor, LineEvent, RouterControl,
+    RouterShell, ShellAction, ShellOutput, SystemStatus, SHELL_LINE_CAPACITY,
 };
 use l2rt_core::ssh::{SshServerConfig, SshServerSession};
 use l2rt_core::tunnel::{L2TunnelCodec, TunnelConfig, TunnelRegistry};
@@ -426,6 +429,7 @@ pub struct KernelRouterControl {
     bridge_nic_mask: u8,
     ssh_connected: bool,
     ssh_authenticated: bool,
+    ssh_config: SshServerConfig,
     clock_ms: i64,
     stats: [WorkerStats; MAX_CPUS],
     stats_count: usize,
@@ -458,6 +462,7 @@ impl KernelRouterControl {
             bridge_nic_mask: 0,
             ssh_connected: false,
             ssh_authenticated: false,
+            ssh_config: SshServerConfig::default_config(),
             clock_ms: now_ms(),
             stats: [WorkerStats::default(); MAX_CPUS],
             stats_count: 0,
@@ -487,10 +492,16 @@ impl KernelRouterControl {
             bridge_nic_mask: 0,
             ssh_connected: false,
             ssh_authenticated: false,
+            ssh_config: SshServerConfig::default_config(),
             clock_ms: now_ms(),
             stats: [WorkerStats::default(); MAX_CPUS],
             stats_count: 0,
         }
+    }
+
+    #[cfg(feature = "interactive")]
+    fn ssh_config(&self) -> SshServerConfig {
+        self.ssh_config
     }
 
     fn tunnel_port_id(&self) -> PortId {
@@ -518,6 +529,14 @@ impl KernelRouterControl {
             .take(config.static_routes_v6_len)
         {
             let _ = self.add_route_v6(route.0, Some(route.1), route.2, route.3);
+        }
+
+        self.shared.set_max_mss(config.tcp_mss);
+        if let Ok(ssh_cfg) = SshServerConfig::with_credentials(
+            config.login_user(),
+            config.login_password(),
+        ) {
+            self.ssh_config = ssh_cfg;
         }
 
         self.extra_ifaces = [NicConfigState::EMPTY; virtio_net::MAX_NICS];
@@ -574,7 +593,29 @@ impl KernelRouterControl {
             })
             .copied();
         if let Some(tunnel) = selected_tunnel {
+            self.shared.set_tunnel_mtu(tunnel.mtu as usize);
             if let (Some(local_v6), Some(remote_v6)) = (tunnel.local_v6, tunnel.remote_v6) {
+                if config.ipsec.valid
+                    && !tunnel.disabled
+                    && config.ipsec.tunnel_name() == tunnel.name()
+                    && config.ipsec.spi_in != 0
+                    && config.ipsec.spi_out != 0
+                    && config.ipsec.key_set
+                {
+                    let sa_cfg = EspSaConfig {
+                        spi_out: config.ipsec.spi_out,
+                        spi_in: config.ipsec.spi_in,
+                        key_out: config.ipsec.key,
+                        salt_out: config.ipsec.salt,
+                        key_in: config.ipsec.key,
+                        salt_in: config.ipsec.salt,
+                        local_ipv6: local_v6,
+                        remote_ipv6: remote_v6,
+                    };
+                    self.shared.set_ipsec_sa(Some(sa_cfg));
+                } else {
+                    self.shared.set_ipsec_sa(None);
+                }
                 let t_mac = if !self.lan_mac.is_zero() {
                     derive_independent_tunnel_mac(self.lan_mac)
                 } else {
@@ -605,6 +646,8 @@ impl KernelRouterControl {
                 }
             }
         } else {
+            self.shared.set_tunnel_mtu(TUNNEL_MTU);
+            self.shared.set_ipsec_sa(None);
             self.tunnel = None;
             self.tunnel_logical_ipv6 = None;
             self.tunnel_disabled = false;
@@ -1087,10 +1130,23 @@ impl RouterControl for KernelRouterControl {
                 (
                     self.tunnel_port_id(),
                     t,
-                    self.shared.config.tunnel_mtu,
-                    self.shared.config.max_mss,
+                    self.shared.tunnel_mtu(),
+                    self.shared.max_mss(),
                 )
             })
+    }
+
+    fn ipsec_status(&self) -> Option<IpsecStatusInfo> {
+        self.shared.ipsec_status().map(|(cfg, stats)| IpsecStatusInfo {
+            spi_out: cfg.spi_out,
+            spi_in: cfg.spi_in,
+            local_ipv6: cfg.local_ipv6,
+            remote_ipv6: cfg.remote_ipv6,
+            tx_packets: stats.tx_packets,
+            rx_packets: stats.rx_packets,
+            auth_failures: stats.auth_failures,
+            replay_drops: stats.replay_drops,
+        })
     }
 
     fn worker_stats(&self, out: &mut [WorkerStats]) -> usize {
@@ -2501,7 +2557,7 @@ mod interactive {
             if out_n > 0 {
                 let mut sent = virtio_net::send_tx_slices(egress_nic, &tx_refs[..out_n]);
                 let mut spins = 0usize;
-                while sent < out_n && spins < 2000 {
+                while sent < out_n && spins < 20_000 {
                     core::hint::spin_loop();
                     sent += virtio_net::send_tx_slices(
                         egress_nic,
@@ -2666,7 +2722,7 @@ mod interactive {
                     if b.len() >= 14 + 40
                         && b[12] == 0x86
                         && b[13] == 0xDD
-                        && (b[14 + 6] == 97 || b[14 + 6] == 44)
+                        && (b[14 + 6] == 97 || b[14 + 6] == 44 || b[14 + 6] == IPPROTO_ESP)
                         && &b[14 + 8..14 + 24] == &tun_cfg.remote_ipv6.0
                         && &b[14 + 24..14 + 40] == &tun_cfg.local_ipv6.0
                     {
@@ -2826,7 +2882,7 @@ mod interactive {
                 ssh_authenticated = false;
                 ssh_shell_announced = false;
             } else if !live_session_present {
-                if SSH_LIVE_SLOT.install(SshServerConfig::default_config()) {
+                if SSH_LIVE_SLOT.install(control.ssh_config()) {
                     live_session_present = true;
                     ssh_shell = KernelShell::new(true);
                     if let Some(config) = restored_config {

@@ -10,7 +10,7 @@
 use core::cell::UnsafeCell;
 use core::hint::spin_loop;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicUsize, Ordering};
 
 use crate::bridge::{L2Bridge, MAX_BRIDGE_PORTS};
 use crate::etherip::{self, EtherIpTunnelConfig};
@@ -18,6 +18,7 @@ use crate::fragment::{
     self, ReassemblyTable, MAX_FRAGMENTS_PER_PACKET,
 };
 use crate::mss;
+use crate::ipsec::{self, EspSaConfig, EspSaState, EspStats, IPPROTO_ESP};
 use crate::tunnel::{L2TunnelCodec, TunnelConfig};
 use crate::types::{
     PacketBuf, PortId, RouterError, ETHERTYPE_IPV4, ETHERTYPE_IPV6, ETH_HEADER_LEN,
@@ -583,6 +584,9 @@ pub struct SharedRouterState {
     pub bridge: SpinLock<L2Bridge>,
     port_kinds: SpinLock<[PortEntry; MAX_ROUTER_PORTS]>,
     pub next_frag_id: AtomicU32,
+    pub ipsec: SpinLock<Option<EspSaState>>,
+    tunnel_mtu: AtomicUsize,
+    max_mss: AtomicU16,
 }
 
 impl SharedRouterState {
@@ -593,7 +597,54 @@ impl SharedRouterState {
             bridge: SpinLock::new(L2Bridge::new(config.fdb_aging_ticks)),
             port_kinds: SpinLock::new([None; MAX_ROUTER_PORTS]),
             next_frag_id: AtomicU32::new(1),
+            ipsec: SpinLock::new(None),
+            tunnel_mtu: AtomicUsize::new(config.tunnel_mtu),
+            max_mss: AtomicU16::new(config.max_mss),
         }
+    }
+
+    /// Return the current dynamic tunnel MTU.
+    #[inline]
+    pub fn tunnel_mtu(&self) -> usize {
+        self.tunnel_mtu.load(Ordering::Relaxed)
+    }
+
+    /// Update the dynamic tunnel MTU, clamped to at least the IPv6 minimum.
+    pub fn set_tunnel_mtu(&self, mtu: usize) {
+        self.tunnel_mtu.store(mtu.max(1280), Ordering::Relaxed);
+    }
+
+    /// Return the current dynamic TCP MSS clamp value.
+    #[inline]
+    pub fn max_mss(&self) -> u16 {
+        self.max_mss.load(Ordering::Relaxed)
+    }
+
+    /// Update the dynamic TCP MSS clamp value, clamped to at least 536.
+    pub fn set_max_mss(&self, mss: u16) {
+        self.max_mss.store(mss.max(536), Ordering::Relaxed);
+    }
+
+    /// Install or clear the IPsec ESP security association for this router.
+    ///
+    /// If an identical SA configuration is already active, preserves the
+    /// existing sequence counter, replay window, and statistics to avoid
+    /// nonce reuse or anti-replay drops across unrelated config commits.
+    pub fn set_ipsec_sa(&self, config: Option<EspSaConfig>) {
+        let mut guard = self.ipsec.lock();
+        match (guard.as_ref(), config) {
+            (Some(existing), Some(new_cfg)) if existing.config == new_cfg => {}
+            (_, Some(new_cfg)) => *guard = Some(EspSaState::new(new_cfg)),
+            (_, None) => *guard = None,
+        }
+    }
+
+    /// Return the configured ESP SA and its statistics, if any.
+    pub fn ipsec_status(&self) -> Option<(EspSaConfig, EspStats)> {
+        self.ipsec
+            .lock()
+            .as_ref()
+            .map(|sa| (sa.config, sa.stats))
     }
 
     fn register_port(&self, port: PortId, kind: PortKind) -> Result<(), RouterError> {
@@ -692,6 +743,7 @@ pub struct WorkerContext {
     lan_scratch: [PacketBuf; LAN_BATCH_CHUNK],
     inner_scratch: PacketBuf,
     encap_scratch: PacketBuf,
+    esp_scratch: PacketBuf,
 }
 
 impl WorkerContext {
@@ -714,6 +766,7 @@ impl WorkerContext {
             lan_scratch: [PacketBuf::new(); LAN_BATCH_CHUNK],
             inner_scratch: PacketBuf::new(),
             encap_scratch: PacketBuf::new(),
+            esp_scratch: PacketBuf::new(),
         }
     }
 
@@ -846,7 +899,7 @@ impl WorkerContext {
             self.stats.rx_packets += 1;
             match mss::inspect_tcp_mss_in_eth_frame(
                 work.packet.as_slice(),
-                shared.config.max_mss,
+                shared.max_mss(),
             ) {
                 Ok(false) => {
                     used_scratch[i] = false;
@@ -859,7 +912,7 @@ impl WorkerContext {
                     self.lan_scratch[i].copy_from_packet(&work.packet);
                     let _ = mss::clamp_tcp_mss_in_eth_frame(
                         self.lan_scratch[i].as_mut_slice(),
-                        shared.config.max_mss,
+                        shared.max_mss(),
                     );
                     self.stats.mss_clamped += 1;
                     used_scratch[i] = true;
@@ -916,6 +969,7 @@ impl WorkerContext {
             match Self::emit_packet_to_ports(
                 &mut self.stats,
                 &mut self.encap_scratch,
+                &mut self.esp_scratch,
                 &mut self.frag_scratch,
                 shared,
                 packet.as_slice(),
@@ -1028,17 +1082,18 @@ impl WorkerContext {
         now_tick: u64,
         tx_out: &mut [TxPacket],
     ) -> Result<usize, RouterError> {
-        if mss::inspect_tcp_mss_in_eth_frame(frame, shared.config.max_mss)? {
+        if mss::inspect_tcp_mss_in_eth_frame(frame, shared.max_mss())? {
             self.inner_scratch.set_from_slice(frame)?;
             if mss::clamp_tcp_mss_in_eth_frame(
                 self.inner_scratch.as_mut_slice(),
-                shared.config.max_mss,
+                shared.max_mss(),
             )? {
                 self.stats.mss_clamped += 1;
             }
             Self::forward_packet(
                 &mut self.stats,
                 &mut self.encap_scratch,
+                &mut self.esp_scratch,
                 &mut self.frag_scratch,
                 shared,
                 port_snapshot,
@@ -1051,6 +1106,7 @@ impl WorkerContext {
             Self::forward_packet(
                 &mut self.stats,
                 &mut self.encap_scratch,
+                &mut self.esp_scratch,
                 &mut self.frag_scratch,
                 shared,
                 port_snapshot,
@@ -1080,6 +1136,14 @@ impl WorkerContext {
             return Err(RouterError::InvalidEtherType);
         }
 
+        let ipsec_active = {
+            let guard = shared.ipsec.lock();
+            matches!(
+                guard.as_ref(),
+                Some(sa) if sa.config.local_ipv6 == cfg.local_ipv6 && sa.config.remote_ipv6 == cfg.remote_ipv6
+            )
+        };
+
         let ipv6_slice = &frame[ETH_HEADER_LEN..];
         let is_fragment = ipv6_slice.len() > 6 && ipv6_slice[6] == IPPROTO_IPV6_FRAG;
 
@@ -1091,6 +1155,27 @@ impl WorkerContext {
                 return Ok(0);
             }
             self.stats.reassembled += 1;
+            let is_esp = self.encap_scratch.len >= IPV6_HEADER_LEN
+                && self.encap_scratch.as_slice()[6] == IPPROTO_ESP;
+            if is_esp {
+                Self::decrypt_esp_ipv6(
+                    shared,
+                    &cfg,
+                    self.encap_scratch.as_slice(),
+                    &mut self.esp_scratch,
+                )?;
+                return self.forward_decrypted_esp_ipv6(
+                    shared,
+                    port_snapshot,
+                    ingress_port,
+                    &cfg,
+                    now_tick,
+                    tx_out,
+                );
+            }
+            if ipsec_active {
+                return Err(RouterError::InvalidProtocol);
+            }
             let decapsulated = etherip::decapsulate_ipv6_packet(
                 self.encap_scratch.as_slice(),
                 Some(cfg.local_ipv6),
@@ -1099,14 +1184,14 @@ impl WorkerContext {
             self.stats.decapsulated += 1;
             let needs_clamp = mss::inspect_tcp_mss_in_eth_frame(
                 decapsulated.inner_frame,
-                shared.config.max_mss,
+                shared.max_mss(),
             )?;
             self.inner_scratch
                 .set_from_slice(decapsulated.inner_frame)?;
             if needs_clamp
                 && mss::clamp_tcp_mss_in_eth_frame(
                     self.inner_scratch.as_mut_slice(),
-                    shared.config.max_mss,
+                    shared.max_mss(),
                 )?
             {
                 self.stats.mss_clamped += 1;
@@ -1115,6 +1200,7 @@ impl WorkerContext {
             Self::forward_packet(
                 &mut self.stats,
                 &mut self.encap_scratch,
+                &mut self.esp_scratch,
                 &mut self.frag_scratch,
                 shared,
                 port_snapshot,
@@ -1125,6 +1211,27 @@ impl WorkerContext {
             )
         } else {
             let ipv6_trimmed = trim_nonfragment_ipv6(ipv6_slice)?;
+            if ipv6_trimmed.len() >= IPV6_HEADER_LEN
+                && ipv6_trimmed[6] == IPPROTO_ESP
+            {
+                Self::decrypt_esp_ipv6(
+                    shared,
+                    &cfg,
+                    ipv6_trimmed,
+                    &mut self.esp_scratch,
+                )?;
+                return self.forward_decrypted_esp_ipv6(
+                    shared,
+                    port_snapshot,
+                    ingress_port,
+                    &cfg,
+                    now_tick,
+                    tx_out,
+                );
+            }
+            if ipsec_active {
+                return Err(RouterError::InvalidProtocol);
+            }
             let decapsulated = etherip::decapsulate_ipv6_packet(
                 ipv6_trimmed,
                 Some(cfg.local_ipv6),
@@ -1140,6 +1247,68 @@ impl WorkerContext {
                 tx_out,
             )
         }
+    }
+
+    fn decrypt_esp_ipv6(
+        shared: &SharedRouterState,
+        cfg: &EtherIpTunnelConfig,
+        ipv6_pkt: &[u8],
+        esp_scratch: &mut PacketBuf,
+    ) -> Result<(), RouterError> {
+        let mut guard = shared.ipsec.lock();
+        match guard.as_mut() {
+            Some(sa)
+                if sa.config.local_ipv6 == cfg.local_ipv6
+                    && sa.config.remote_ipv6 == cfg.remote_ipv6 =>
+            {
+                ipsec::decapsulate_ipv6_packet_into(ipv6_pkt, sa, esp_scratch)
+            }
+            _ => Err(RouterError::InvalidProtocol),
+        }
+    }
+
+    fn forward_decrypted_esp_ipv6(
+        &mut self,
+        shared: &SharedRouterState,
+        port_snapshot: &[PortEntry; MAX_ROUTER_PORTS],
+        ingress_port: PortId,
+        cfg: &EtherIpTunnelConfig,
+        now_tick: u64,
+        tx_out: &mut [TxPacket],
+    ) -> Result<usize, RouterError> {
+        let decapsulated = etherip::decapsulate_ipv6_packet(
+            self.esp_scratch.as_slice(),
+            Some(cfg.local_ipv6),
+            Some(cfg.remote_ipv6),
+        )?;
+        self.stats.decapsulated += 1;
+        let needs_clamp = mss::inspect_tcp_mss_in_eth_frame(
+            decapsulated.inner_frame,
+            shared.max_mss(),
+        )?;
+        self.inner_scratch
+            .set_from_slice(decapsulated.inner_frame)?;
+        if needs_clamp
+            && mss::clamp_tcp_mss_in_eth_frame(
+                self.inner_scratch.as_mut_slice(),
+                shared.max_mss(),
+            )?
+        {
+            self.stats.mss_clamped += 1;
+        }
+
+        Self::forward_packet(
+            &mut self.stats,
+            &mut self.encap_scratch,
+            &mut self.esp_scratch,
+            &mut self.frag_scratch,
+            shared,
+            port_snapshot,
+            ingress_port,
+            self.inner_scratch.as_slice(),
+            now_tick,
+            tx_out,
+        )
     }
 
     fn process_generic_tunnel_frame(
@@ -1175,13 +1344,13 @@ impl WorkerContext {
                     self.stats.decapsulated += 1;
                     let needs_clamp = mss::inspect_tcp_mss_in_eth_frame(
                         decapsulated,
-                        shared.config.max_mss,
+                        shared.max_mss(),
                     )?;
                     self.inner_scratch.set_from_slice(decapsulated)?;
                     if needs_clamp
                         && mss::clamp_tcp_mss_in_eth_frame(
                             self.inner_scratch.as_mut_slice(),
-                            shared.config.max_mss,
+                            shared.max_mss(),
                         )?
                     {
                         self.stats.mss_clamped += 1;
@@ -1190,6 +1359,7 @@ impl WorkerContext {
                     Self::forward_packet(
                         &mut self.stats,
                         &mut self.encap_scratch,
+                        &mut self.esp_scratch,
                         &mut self.frag_scratch,
                         shared,
                         port_snapshot,
@@ -1231,6 +1401,7 @@ impl WorkerContext {
     fn forward_packet(
         stats: &mut WorkerStats,
         encap_scratch: &mut PacketBuf,
+        esp_scratch: &mut PacketBuf,
         frag_scratch: &mut [PacketBuf; MAX_FRAGMENTS_PER_PACKET],
         shared: &SharedRouterState,
         port_snapshot: &[PortEntry; MAX_ROUTER_PORTS],
@@ -1249,6 +1420,7 @@ impl WorkerContext {
         Self::emit_packet_to_ports(
             stats,
             encap_scratch,
+            esp_scratch,
             frag_scratch,
             shared,
             frame,
@@ -1261,6 +1433,7 @@ impl WorkerContext {
     fn emit_packet_to_ports(
         stats: &mut WorkerStats,
         encap_scratch: &mut PacketBuf,
+        esp_scratch: &mut PacketBuf,
         frag_scratch: &mut [PacketBuf; MAX_FRAGMENTS_PER_PACKET],
         shared: &SharedRouterState,
         frame: &[u8],
@@ -1277,6 +1450,7 @@ impl WorkerContext {
             Self::emit_to_egress(
                 stats,
                 encap_scratch,
+                esp_scratch,
                 frag_scratch,
                 shared,
                 egress_port,
@@ -1292,6 +1466,7 @@ impl WorkerContext {
     fn emit_to_egress(
         stats: &mut WorkerStats,
         encap_scratch: &mut PacketBuf,
+        esp_scratch: &mut PacketBuf,
         frag_scratch: &mut [PacketBuf; MAX_FRAGMENTS_PER_PACKET],
         shared: &SharedRouterState,
         egress_port: PortId,
@@ -1311,33 +1486,72 @@ impl WorkerContext {
                 Ok(())
             }
             PortKind::EtherIpTunnel(cfg) => {
-                let outer_ipv6_len =
-                    IPV6_HEADER_LEN + etherip::ETHERIP_HEADER_LEN + frame.len();
-                if outer_ipv6_len <= shared.config.tunnel_mtu {
-                    if *out_count >= tx_out.len() {
+                let mut ipsec_guard = shared.ipsec.lock();
+                let ipsec_match = matches!(
+                    ipsec_guard.as_ref(),
+                    Some(sa) if sa.config.local_ipv6 == cfg.local_ipv6 && sa.config.remote_ipv6 == cfg.remote_ipv6
+                );
+                if ipsec_match {
+                    etherip::encapsulate_ipv6_into(frame, &cfg, encap_scratch)?;
+                    ipsec::encapsulate_ipv6_eth_into(
+                        encap_scratch.as_slice(),
+                        ipsec_guard.as_mut().unwrap(),
+                        esp_scratch,
+                    )?;
+                    drop(ipsec_guard);
+                    stats.encapsulated += 1;
+                    let outer_ipv6_len =
+                        esp_scratch.len.saturating_sub(ETH_HEADER_LEN);
+                    if outer_ipv6_len <= shared.tunnel_mtu() {
+                        if *out_count >= tx_out.len() {
+                            return Err(RouterError::BufferFull);
+                        }
+                        tx_out[*out_count].egress_port = egress_port;
+                        tx_out[*out_count].packet.copy_from_packet(esp_scratch);
+                        *out_count += 1;
+                        Ok(())
+                    } else {
+                        Self::emit_outer_tunnel_packet(
+                            stats,
+                            frag_scratch,
+                            shared,
+                            egress_port,
+                            esp_scratch,
+                            true,
+                            tx_out,
+                            out_count,
+                        )
+                    }
+                } else {
+                    drop(ipsec_guard);
+                    let outer_ipv6_len =
+                        IPV6_HEADER_LEN + etherip::ETHERIP_HEADER_LEN + frame.len();
+                    if outer_ipv6_len <= shared.tunnel_mtu() {
+                        if *out_count >= tx_out.len() {
+                            etherip::encapsulate_ipv6_into(frame, &cfg, encap_scratch)?;
+                            stats.encapsulated += 1;
+                            return Err(RouterError::BufferFull);
+                        }
+                        let slot = &mut tx_out[*out_count];
+                        etherip::encapsulate_ipv6_into(frame, &cfg, &mut slot.packet)?;
+                        slot.egress_port = egress_port;
+                        *out_count += 1;
+                        stats.encapsulated += 1;
+                        Ok(())
+                    } else {
                         etherip::encapsulate_ipv6_into(frame, &cfg, encap_scratch)?;
                         stats.encapsulated += 1;
-                        return Err(RouterError::BufferFull);
+                        Self::emit_outer_tunnel_packet(
+                            stats,
+                            frag_scratch,
+                            shared,
+                            egress_port,
+                            encap_scratch,
+                            true,
+                            tx_out,
+                            out_count,
+                        )
                     }
-                    let slot = &mut tx_out[*out_count];
-                    etherip::encapsulate_ipv6_into(frame, &cfg, &mut slot.packet)?;
-                    slot.egress_port = egress_port;
-                    *out_count += 1;
-                    stats.encapsulated += 1;
-                    Ok(())
-                } else {
-                    etherip::encapsulate_ipv6_into(frame, &cfg, encap_scratch)?;
-                    stats.encapsulated += 1;
-                    Self::emit_outer_tunnel_packet(
-                        stats,
-                        frag_scratch,
-                        shared,
-                        egress_port,
-                        encap_scratch,
-                        true,
-                        tx_out,
-                        out_count,
-                    )
                 }
             }
             PortKind::Tunnel(cfg) => {
@@ -1345,7 +1559,7 @@ impl WorkerContext {
                     .overhead_bytes()
                     .saturating_sub(ETH_HEADER_LEN)
                     .saturating_add(frame.len());
-                if !cfg.encapsulates_ipv6() || outer_ipv6_len <= shared.config.tunnel_mtu {
+                if !cfg.encapsulates_ipv6() || outer_ipv6_len <= shared.tunnel_mtu() {
                     if *out_count >= tx_out.len() {
                         cfg.encapsulate_into(frame, encap_scratch)?;
                         stats.encapsulated += 1;
@@ -1386,10 +1600,10 @@ impl WorkerContext {
         out_count: &mut usize,
     ) -> Result<(), RouterError> {
         let outer_ipv6_len = encapsulated.len.saturating_sub(ETH_HEADER_LEN);
-        if outer_is_ipv6 && outer_ipv6_len > shared.config.tunnel_mtu {
+        if outer_is_ipv6 && outer_ipv6_len > shared.tunnel_mtu() {
             let count = fragment::fragment_eth_ipv6_frame(
                 encapsulated.as_slice(),
-                shared.config.tunnel_mtu,
+                shared.tunnel_mtu(),
                 shared.next_frag_id(),
                 frag_scratch,
             )?;
@@ -1427,7 +1641,8 @@ mod tests {
     use super::*;
     use crate::checksum;
     use crate::types::{
-        Ipv6Addr, MacAddr, ETHERTYPE_IPV4, ETHERTYPE_VLAN, IPPROTO_TCP, MAX_PACKET_SIZE,
+        Ipv6Addr, MacAddr, ETHERTYPE_IPV4, ETHERTYPE_VLAN, IPPROTO_ETHERIP, IPPROTO_TCP,
+        MAX_PACKET_SIZE,
     };
 
     const LAN_A: PortId = PortId(1);
@@ -2688,5 +2903,168 @@ mod tests {
     fn cross_protocol_l2_bridge_etherip_to_vxlan_ipv4_and_ipv6() {
         run_cross_protocol_bridge(false);
         run_cross_protocol_bridge(true);
+    }
+
+    fn build_eth_ipv4_udp_frame(total_len: usize) -> std::vec::Vec<u8> {
+        assert!(total_len >= ETH_HEADER_LEN + 20);
+        let mut frame = std::vec![0u8; total_len];
+        frame[0..6].copy_from_slice(&HOST_B_MAC.0);
+        frame[6..12].copy_from_slice(&HOST_A_MAC.0);
+        frame[12..14].copy_from_slice(&ETHERTYPE_IPV4.to_be_bytes());
+        let ip_len = total_len - ETH_HEADER_LEN;
+        let ip = &mut frame[ETH_HEADER_LEN..ETH_HEADER_LEN + 20];
+        ip[0] = 0x45;
+        ip[2..4].copy_from_slice(&(ip_len as u16).to_be_bytes());
+        ip[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
+        ip[8] = 64;
+        ip[9] = 17;
+        ip[12..16].copy_from_slice(&[10, 0, 0, 1]);
+        ip[16..20].copy_from_slice(&[10, 0, 0, 2]);
+        for (i, byte) in frame[ETH_HEADER_LEN + 20..].iter_mut().enumerate() {
+            *byte = ((i * 7 + 3) % 251) as u8;
+        }
+        frame
+    }
+
+    #[test]
+    fn etherip_ipsec_esp_roundtrip_and_fragmentation() {
+        let config = RouterConfig {
+            max_mss: 1460,
+            tunnel_mtu: 1280,
+            fdb_aging_ticks: 300,
+            reassembly_timeout_ticks: 1000,
+        };
+        let shared_a = SharedRouterState::new(config);
+        let shared_b = SharedRouterState::new(config);
+        shared_a.add_lan_port(LAN_A).unwrap();
+        shared_a.add_tunnel_port(TUN_A, tunnel_a_to_b()).unwrap();
+        shared_b.add_tunnel_port(TUN_B, tunnel_b_to_a()).unwrap();
+        shared_b.add_lan_port(LAN_B).unwrap();
+
+        let key = [0x42u8; 32];
+        let salt = [0x24u8; 4];
+        let sa_a = EspSaConfig::symmetric(0x1234, key, salt, ROUTER_A_IP, ROUTER_B_IP);
+        let sa_b = EspSaConfig::symmetric(0x1234, key, salt, ROUTER_B_IP, ROUTER_A_IP);
+        shared_a.set_ipsec_sa(Some(sa_a));
+        shared_b.set_ipsec_sa(Some(sa_b));
+
+        let mut worker_a = WorkerContext::for_router(0, &shared_a);
+        let mut worker_b = WorkerContext::for_router(0, &shared_b);
+        let mut tx_a = [TxPacket::default(); MAX_TX_BATCH];
+        let mut tx_b = [TxPacket::default(); MAX_TX_BATCH];
+
+        // Small frame: unfragmented ESP transport-mode packet.
+        let small = build_eth_ipv4_udp_frame(64);
+        let emitted_a = worker_a
+            .process_packet(&shared_a, LAN_A, &small, 1, &mut tx_a)
+            .unwrap();
+        assert_eq!(emitted_a, 1);
+        assert_eq!(tx_a[0].egress_port, TUN_A);
+        let small_esp = tx_a[0].packet.as_slice();
+        assert_eq!(
+            u16::from_be_bytes([small_esp[12], small_esp[13]]),
+            ETHERTYPE_IPV6
+        );
+        assert_eq!(small_esp[ETH_HEADER_LEN + 6], IPPROTO_ESP);
+        let emitted_b = worker_b
+            .process_packet(&shared_b, TUN_B, small_esp, 2, &mut tx_b)
+            .unwrap();
+        assert_eq!(emitted_b, 1);
+        assert_eq!(tx_b[0].egress_port, LAN_B);
+        assert_eq!(tx_b[0].packet.as_slice(), &small[..]);
+
+        // 1450-byte frame: ESP-protected outer IPv6 packet must be fragmented.
+        let large = build_eth_ipv4_udp_frame(1450);
+        let emitted_a = worker_a
+            .process_packet(&shared_a, LAN_A, &large, 10, &mut tx_a)
+            .unwrap();
+        assert!(
+            emitted_a >= 2,
+            "expected fragmentation of ESP packet, got {emitted_a}"
+        );
+        for tx in tx_a.iter().take(emitted_a) {
+            assert_eq!(tx.egress_port, TUN_A);
+            let fragment = tx.packet.as_slice();
+            assert_eq!(fragment[ETH_HEADER_LEN + 6], IPPROTO_IPV6_FRAG);
+            assert_eq!(
+                fragment[ETH_HEADER_LEN + IPV6_HEADER_LEN],
+                IPPROTO_ESP
+            );
+        }
+
+        let mut delivered: std::vec::Vec<std::vec::Vec<u8>> = std::vec::Vec::new();
+        for (i, tx) in tx_a.iter().take(emitted_a).enumerate() {
+            let emitted_b = worker_b
+                .process_packet(
+                    &shared_b,
+                    TUN_B,
+                    tx.packet.as_slice(),
+                    20 + i as u64,
+                    &mut tx_b,
+                )
+                .unwrap();
+            if i + 1 < emitted_a {
+                assert_eq!(emitted_b, 0, "reassembly should still be waiting");
+            }
+            for out in tx_b.iter().take(emitted_b) {
+                assert_eq!(out.egress_port, LAN_B);
+                delivered.push(out.packet.as_slice().to_vec());
+            }
+        }
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0], large);
+        assert_eq!(worker_a.stats.fragmented, 1);
+        assert_eq!(worker_b.stats.reassembled, 1);
+        assert_eq!(worker_a.stats.dropped, 0);
+        assert_eq!(worker_b.stats.dropped, 0);
+
+        let (cfg_a, stats_a) = shared_a.ipsec_status().expect("SA A configured");
+        assert_eq!(cfg_a, sa_a);
+        assert_eq!(stats_a.tx_packets, 2);
+        let (cfg_b, stats_b) = shared_b.ipsec_status().expect("SA B configured");
+        assert_eq!(cfg_b, sa_b);
+        assert_eq!(stats_b.rx_packets, 2);
+    }
+
+    #[test]
+    fn etherip_ipsec_rejects_plaintext_downgrade() {
+        let config = RouterConfig {
+            max_mss: 1460,
+            tunnel_mtu: 1280,
+            fdb_aging_ticks: 300,
+            reassembly_timeout_ticks: 1000,
+        };
+        let shared_b = SharedRouterState::new(config);
+        shared_b
+            .add_tunnel_port(TUN_B, tunnel_b_to_a())
+            .unwrap();
+        shared_b.add_lan_port(LAN_B).unwrap();
+        let sa_b = EspSaConfig::symmetric(
+            0x1234,
+            [0x42u8; 32],
+            [0x24u8; 4],
+            ROUTER_B_IP,
+            ROUTER_A_IP,
+        );
+        shared_b.set_ipsec_sa(Some(sa_b));
+
+        let inner = build_eth_ipv4_udp_frame(64);
+        let plaintext = etherip::encapsulate_ipv6(&inner, &tunnel_a_to_b()).unwrap();
+        assert_eq!(
+            plaintext.as_slice()[ETH_HEADER_LEN + 6],
+            IPPROTO_ETHERIP
+        );
+
+        let mut worker_b = WorkerContext::for_router(0, &shared_b);
+        let mut tx_b = [TxPacket::default(); MAX_TX_BATCH];
+        let result = worker_b.process_packet(
+            &shared_b,
+            TUN_B,
+            plaintext.as_slice(),
+            1,
+            &mut tx_b,
+        );
+        assert_eq!(result, Err(RouterError::InvalidProtocol));
+        assert_eq!(worker_b.stats.dropped, 1);
     }
 }

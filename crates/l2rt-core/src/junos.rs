@@ -27,7 +27,9 @@ pub const MAX_JUNOS_BRIDGE_DOMAINS: usize = 4;
 /// Maximum number of member interfaces per bridge domain.
 pub const MAX_BRIDGE_MEMBERS: usize = 8;
 
-const NAME_CAPACITY: usize = 32;
+/// Maximum length of an interface, tunnel, or bridge domain name.
+pub const MAX_NAME_LEN: usize = 32;
+const NAME_CAPACITY: usize = MAX_NAME_LEN;
 const HIERARCHY_CAPACITY: usize = 128;
 const USER_CAPACITY: usize = 32;
 const MAX_TOKENS: usize = 32;
@@ -284,6 +286,103 @@ impl Default for BridgeDomainStanza {
     }
 }
 
+/// A configured IPsec tunnel security association stanza.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IpsecStanza {
+    pub valid: bool,
+    pub tunnel_name: [u8; MAX_NAME_LEN],
+    pub tunnel_name_len: usize,
+    pub spi_out: u32,
+    pub spi_in: u32,
+    pub key: [u8; 32],
+    pub key_set: bool,
+    pub salt: [u8; 4],
+}
+
+impl IpsecStanza {
+    pub const EMPTY: Self = Self {
+        valid: false,
+        tunnel_name: [0u8; MAX_NAME_LEN],
+        tunnel_name_len: 0,
+        spi_out: 0,
+        spi_in: 0,
+        key: [0u8; 32],
+        key_set: false,
+        salt: [0u8; 4],
+    };
+
+    pub fn tunnel_name(&self) -> &str {
+        let len = self.tunnel_name_len.min(MAX_NAME_LEN);
+        core::str::from_utf8(&self.tunnel_name[..len]).unwrap_or("")
+    }
+
+    pub fn set_tunnel_name(&mut self, name: &str) -> bool {
+        copy_name(&mut self.tunnel_name, &mut self.tunnel_name_len, name)
+    }
+}
+
+impl Default for IpsecStanza {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Parse a decimal `u32` or a `0x`-prefixed hexadecimal value.
+pub fn parse_u32_or_hex(s: &str) -> Option<u32> {
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        if hex.is_empty() || hex.len() > 8 {
+            return None;
+        }
+        let mut value = 0u32;
+        for byte in hex.bytes() {
+            let digit = hex_nibble(byte)?;
+            value = (value << 4) | digit as u32;
+        }
+        Some(value)
+    } else {
+        s.parse::<u32>().ok()
+    }
+}
+
+/// Parse exactly `2 * N` hexadecimal characters into `N` bytes.
+///
+/// An optional `0x` or `0X` prefix is accepted.
+pub fn parse_hex_bytes<const N: usize>(s: &str) -> Option<[u8; N]> {
+    let hex = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+    if hex.len() != N * 2 {
+        return None;
+    }
+    let bytes = hex.as_bytes();
+    let mut out = [0u8; N];
+    let mut i = 0usize;
+    while i < N {
+        let hi = hex_nibble(bytes[i * 2])?;
+        let lo = hex_nibble(bytes[i * 2 + 1])?;
+        out[i] = (hi << 4) | lo;
+        i += 1;
+    }
+    Some(out)
+}
+
+/// Write bytes as lowercase hexadecimal without a prefix.
+pub fn write_hex_bytes(out: &mut dyn fmt::Write, bytes: &[u8]) -> fmt::Result {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    for &byte in bytes {
+        out.write_char(DIGITS[(byte >> 4) as usize] as char)?;
+        out.write_char(DIGITS[(byte & 0x0f) as usize] as char)?;
+    }
+    Ok(())
+}
+
 enum EndpointDisplay {
     V4(Ipv4Addr),
     V6(Ipv6Addr),
@@ -329,22 +428,82 @@ pub struct JunosConfig {
     pub static_routes_v6: [StaticRouteV6; MAX_JUNOS_STATIC_V6],
     pub static_routes_v6_len: usize,
     pub bridge_domains: [BridgeDomainStanza; MAX_JUNOS_BRIDGE_DOMAINS],
+    pub ipsec: IpsecStanza,
+    pub login_configured: bool,
+    pub login_user: [u8; 32],
+    pub login_user_len: usize,
+    pub login_password: [u8; 32],
+    pub login_password_len: usize,
 }
 
 impl JunosConfig {
+    pub const EMPTY: Self = Self {
+        host_name: [0u8; NAME_CAPACITY],
+        host_name_len: 0,
+        tcp_mss: DEFAULT_TCP_MSS,
+        interfaces: [InterfaceConfig::EMPTY; MAX_JUNOS_INTERFACES],
+        tunnels: [TunnelStanza::EMPTY; MAX_JUNOS_TUNNELS],
+        static_routes_v4: [EMPTY_STATIC_V4; MAX_JUNOS_STATIC_V4],
+        static_routes_v4_len: 0,
+        static_routes_v6: [EMPTY_STATIC_V6; MAX_JUNOS_STATIC_V6],
+        static_routes_v6_len: 0,
+        bridge_domains: [BridgeDomainStanza::EMPTY; MAX_JUNOS_BRIDGE_DOMAINS],
+        ipsec: IpsecStanza::EMPTY,
+        login_configured: false,
+        login_user: [0u8; 32],
+        login_user_len: 0,
+        login_password: [0u8; 32],
+        login_password_len: 0,
+    };
+
     pub const fn new() -> Self {
-        Self {
-            host_name: [0u8; NAME_CAPACITY],
-            host_name_len: 0,
-            tcp_mss: DEFAULT_TCP_MSS,
-            interfaces: [InterfaceConfig::EMPTY; MAX_JUNOS_INTERFACES],
-            tunnels: [TunnelStanza::EMPTY; MAX_JUNOS_TUNNELS],
-            static_routes_v4: [EMPTY_STATIC_V4; MAX_JUNOS_STATIC_V4],
-            static_routes_v4_len: 0,
-            static_routes_v6: [EMPTY_STATIC_V6; MAX_JUNOS_STATIC_V6],
-            static_routes_v6_len: 0,
-            bridge_domains: [BridgeDomainStanza::EMPTY; MAX_JUNOS_BRIDGE_DOMAINS],
+        Self::EMPTY
+    }
+
+    pub fn login_user(&self) -> &str {
+        if self.login_configured && self.login_user_len > 0 && self.login_user_len <= 32 {
+            core::str::from_utf8(&self.login_user[..self.login_user_len]).unwrap_or("admin")
+        } else {
+            "admin"
         }
+    }
+
+    pub fn login_password(&self) -> &str {
+        if self.login_configured && self.login_password_len > 0 && self.login_password_len <= 32 {
+            core::str::from_utf8(&self.login_password[..self.login_password_len]).unwrap_or("l2rt")
+        } else {
+            "l2rt"
+        }
+    }
+
+    pub fn set_login_credentials(&mut self, user: &str, password: &str) -> Result<(), &'static str> {
+        fn valid_field(value: &str) -> bool {
+            !value.is_empty()
+                && value.len() <= 32
+                && value.bytes().all(|b| (0x21..=0x7e).contains(&b))
+        }
+        if !valid_field(user) {
+            return Err("invalid login username");
+        }
+        if !valid_field(password) {
+            return Err("invalid login password");
+        }
+        self.login_user = [0u8; 32];
+        self.login_user[..user.len()].copy_from_slice(user.as_bytes());
+        self.login_user_len = user.len();
+        self.login_password = [0u8; 32];
+        self.login_password[..password.len()].copy_from_slice(password.as_bytes());
+        self.login_password_len = password.len();
+        self.login_configured = true;
+        Ok(())
+    }
+
+    pub fn clear_login_credentials(&mut self) {
+        self.login_configured = false;
+        self.login_user = [0u8; 32];
+        self.login_user_len = 0;
+        self.login_password = [0u8; 32];
+        self.login_password_len = 0;
     }
 
     pub fn host_name_str(&self) -> &str {
@@ -502,6 +661,18 @@ impl JunosConfig {
                 }
             }
         }
+
+        if self.ipsec.valid {
+            if self.find_tunnel(self.ipsec.tunnel_name()).is_none() {
+                return Err("ipsec references unknown tunnel");
+            }
+            if self.ipsec.spi_in == 0 || self.ipsec.spi_out == 0 {
+                return Err("ipsec requires non-zero spi");
+            }
+            if !self.ipsec.key_set {
+                return Err("ipsec requires a 256-bit key");
+            }
+        }
         Ok(())
     }
 
@@ -509,6 +680,15 @@ impl JunosConfig {
     pub fn write_hierarchical(&self, out: &mut dyn Write) -> fmt::Result {
         writeln!(out, "system {{")?;
         writeln!(out, "    host-name {};", self.host_name_str())?;
+        if self.login_configured {
+            writeln!(out, "    login {{")?;
+            writeln!(out, "        user {} {{", self.login_user())?;
+            writeln!(out, "            authentication {{")?;
+            writeln!(out, "                plain-text-password {};", self.login_password())?;
+            writeln!(out, "            }}")?;
+            writeln!(out, "        }}")?;
+            writeln!(out, "    }}")?;
+        }
         writeln!(out, "}}")?;
 
         let has_interfaces = self.interfaces.iter().any(|iface| iface.valid);
@@ -623,12 +803,35 @@ impl JunosConfig {
         writeln!(out, "            }}")?;
         writeln!(out, "        }}")?;
         writeln!(out, "    }}")?;
+        if self.ipsec.valid {
+            writeln!(out, "    ipsec {{")?;
+            writeln!(out, "        tunnel {} {{", self.ipsec.tunnel_name())?;
+            writeln!(out, "            cipher chacha20-poly1305;")?;
+            writeln!(out, "            spi-in 0x{:08x};", self.ipsec.spi_in)?;
+            writeln!(out, "            spi-out 0x{:08x};", self.ipsec.spi_out)?;
+            write!(out, "            key ")?;
+            write_hex_bytes(out, &self.ipsec.key)?;
+            writeln!(out, ";")?;
+            write!(out, "            salt ")?;
+            write_hex_bytes(out, &self.ipsec.salt)?;
+            writeln!(out, ";")?;
+            writeln!(out, "        }}")?;
+            writeln!(out, "    }}")?;
+        }
         writeln!(out, "}}")
     }
 
     /// Format the configuration as flat `set` commands.
     pub fn write_set(&self, out: &mut dyn Write) -> fmt::Result {
         writeln!(out, "set system host-name {}", self.host_name_str())?;
+        if self.login_configured {
+            writeln!(
+                out,
+                "set system login user {} authentication plain-text-password {}",
+                self.login_user(),
+                self.login_password()
+            )?;
+        }
         for iface in self.interfaces.iter().filter(|iface| iface.valid) {
             if iface.disabled {
                 writeln!(out, "set interfaces {} disable", iface.name())?;
@@ -706,7 +909,11 @@ impl JunosConfig {
             out,
             "set security flow tcp-mss all-tcp mss {}",
             self.tcp_mss
-        )
+        )?;
+        if self.ipsec.valid {
+            write_ipsec_set_lines(out, "", &self.ipsec)?;
+        }
+        Ok(())
     }
 
     /// Write a `show | compare` style diff from `self` (active) to `candidate`.
@@ -722,6 +929,28 @@ impl JunosConfig {
                 "+ set system host-name {}",
                 candidate.host_name_str()
             )?;
+        }
+        let login_same = self.login_configured == candidate.login_configured
+            && (!self.login_configured
+                || (self.login_user() == candidate.login_user()
+                    && self.login_password() == candidate.login_password()));
+        if !login_same {
+            if self.login_configured {
+                writeln!(
+                    out,
+                    "- set system login user {} authentication plain-text-password {}",
+                    self.login_user(),
+                    self.login_password()
+                )?;
+            }
+            if candidate.login_configured {
+                writeln!(
+                    out,
+                    "+ set system login user {} authentication plain-text-password {}",
+                    candidate.login_user(),
+                    candidate.login_password()
+                )?;
+            }
         }
         if self.tcp_mss != candidate.tcp_mss {
             writeln!(
@@ -899,6 +1128,76 @@ impl JunosConfig {
             }
         }
 
+        // IPsec security association.
+        if self.ipsec != candidate.ipsec {
+            let old = &self.ipsec;
+            let new = &candidate.ipsec;
+            if old.valid
+                && (!new.valid || old.tunnel_name() != new.tunnel_name())
+            {
+                write_ipsec_set_lines(out, "- ", old)?;
+            }
+            if new.valid
+                && (!old.valid || old.tunnel_name() != new.tunnel_name())
+            {
+                write_ipsec_set_lines(out, "+ ", new)?;
+            } else if old.valid && new.valid && old.tunnel_name() == new.tunnel_name() {
+                let name = new.tunnel_name();
+                if old.spi_in != new.spi_in {
+                    if old.spi_in != 0 {
+                        writeln!(
+                            out,
+                            "- set security ipsec tunnel {} spi-in 0x{:08x}",
+                            name, old.spi_in
+                        )?;
+                    }
+                    if new.spi_in != 0 {
+                        writeln!(
+                            out,
+                            "+ set security ipsec tunnel {} spi-in 0x{:08x}",
+                            name, new.spi_in
+                        )?;
+                    }
+                }
+                if old.spi_out != new.spi_out {
+                    if old.spi_out != 0 {
+                        writeln!(
+                            out,
+                            "- set security ipsec tunnel {} spi-out 0x{:08x}",
+                            name, old.spi_out
+                        )?;
+                    }
+                    if new.spi_out != 0 {
+                        writeln!(
+                            out,
+                            "+ set security ipsec tunnel {} spi-out 0x{:08x}",
+                            name, new.spi_out
+                        )?;
+                    }
+                }
+                if old.key != new.key || old.key_set != new.key_set {
+                    if old.key_set {
+                        write!(out, "- set security ipsec tunnel {} key ", name)?;
+                        write_hex_bytes(out, &old.key)?;
+                        writeln!(out)?;
+                    }
+                    if new.key_set {
+                        write!(out, "+ set security ipsec tunnel {} key ", name)?;
+                        write_hex_bytes(out, &new.key)?;
+                        writeln!(out)?;
+                    }
+                }
+                if old.salt != new.salt {
+                    write!(out, "- set security ipsec tunnel {} salt ", name)?;
+                    write_hex_bytes(out, &old.salt)?;
+                    writeln!(out)?;
+                    write!(out, "+ set security ipsec tunnel {} salt ", name)?;
+                    write_hex_bytes(out, &new.salt)?;
+                    writeln!(out)?;
+                }
+            }
+        }
+
         // Bridge domains.
         for old in self.bridge_domains.iter().filter(|bd| bd.valid) {
             let new = candidate.find_bridge_domain(old.name());
@@ -987,6 +1286,51 @@ fn write_tunnel_set_line(out: &mut dyn Write, prefix: &str, tunnel: &TunnelStanz
             tunnel.mtu
         ),
     }
+}
+
+fn write_ipsec_status(ctrl: &dyn RouterControl, out: &mut ShellOutput) {
+    let Some(st) = ctrl.ipsec_status() else {
+        let _ = writeln!(out, "No active IPsec security association.");
+        return;
+    };
+    let _ = writeln!(out, "cipher chacha20-poly1305");
+    let _ = writeln!(out, "local {} -> remote {}", st.local_ipv6, st.remote_ipv6);
+    let _ = writeln!(out, "spi-in 0x{:08x}", st.spi_in);
+    let _ = writeln!(out, "spi-out 0x{:08x}", st.spi_out);
+    let _ = writeln!(out, "tx_packets {}", st.tx_packets);
+    let _ = writeln!(out, "rx_packets {}", st.rx_packets);
+    let _ = writeln!(out, "auth_failures {}", st.auth_failures);
+    let _ = writeln!(out, "replay_drops {}", st.replay_drops);
+}
+
+fn write_ipsec_set_lines(
+    out: &mut dyn Write,
+    prefix: &str,
+    ipsec: &IpsecStanza,
+) -> fmt::Result {
+    let name = ipsec.tunnel_name();
+    if ipsec.spi_in != 0 {
+        writeln!(
+            out,
+            "{}set security ipsec tunnel {} spi-in 0x{:08x}",
+            prefix, name, ipsec.spi_in
+        )?;
+    }
+    if ipsec.spi_out != 0 {
+        writeln!(
+            out,
+            "{}set security ipsec tunnel {} spi-out 0x{:08x}",
+            prefix, name, ipsec.spi_out
+        )?;
+    }
+    if ipsec.key_set {
+        write!(out, "{}set security ipsec tunnel {} key ", prefix, name)?;
+        write_hex_bytes(out, &ipsec.key)?;
+        writeln!(out)?;
+    }
+    write!(out, "{}set security ipsec tunnel {} salt ", prefix, name)?;
+    write_hex_bytes(out, &ipsec.salt)?;
+    writeln!(out)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1301,6 +1645,15 @@ impl JunosShell {
                 }
                 _ => {
                     let _ = writeln!(out, "Usage: show system statistics");
+                }
+            }
+        } else if sub.eq_ignore_ascii_case("security") {
+            match tokens.next() {
+                Some(next) if next.eq_ignore_ascii_case("ipsec") => {
+                    write_ipsec_status(ctrl, out);
+                }
+                _ => {
+                    let _ = writeln!(out, "Usage: show security ipsec");
                 }
             }
         } else {
@@ -1832,10 +2185,28 @@ fn apply_set(cfg: &mut JunosConfig, tokens: &[&str]) -> Result<(), &'static str>
             }
             return Ok(());
         }
+        if tokens.len() == 6
+            && tokens[1].eq_ignore_ascii_case("login")
+            && tokens[2].eq_ignore_ascii_case("user")
+            && tokens[4].eq_ignore_ascii_case("password")
+        {
+            return cfg.set_login_credentials(tokens[3], tokens[5]);
+        }
+        if tokens.len() == 7
+            && tokens[1].eq_ignore_ascii_case("login")
+            && tokens[2].eq_ignore_ascii_case("user")
+            && tokens[4].eq_ignore_ascii_case("authentication")
+            && tokens[5].eq_ignore_ascii_case("plain-text-password")
+        {
+            return cfg.set_login_credentials(tokens[3], tokens[6]);
+        }
         return Err("unsupported system configuration");
     }
 
     if tokens[0].eq_ignore_ascii_case("security") {
+        if tokens.len() >= 2 && tokens[1].eq_ignore_ascii_case("ipsec") {
+            return apply_set_ipsec(cfg, tokens);
+        }
         if tokens.len() == 6
             && tokens[1].eq_ignore_ascii_case("flow")
             && tokens[2].eq_ignore_ascii_case("tcp-mss")
@@ -1980,6 +2351,55 @@ fn apply_set(cfg: &mut JunosConfig, tokens: &[&str]) -> Result<(), &'static str>
         return Err("unsupported routing-options configuration");
     }
     Err("unsupported configuration path")
+}
+
+fn apply_set_ipsec(cfg: &mut JunosConfig, tokens: &[&str]) -> Result<(), &'static str> {
+    if tokens.len() != 6
+        || !tokens[0].eq_ignore_ascii_case("security")
+        || !tokens[1].eq_ignore_ascii_case("ipsec")
+        || !tokens[2].eq_ignore_ascii_case("tunnel")
+    {
+        return Err("unsupported security configuration");
+    }
+    let name = tokens[3];
+    let field = tokens[4];
+    let value = tokens[5];
+    let mut stanza = cfg.ipsec;
+    if !stanza.set_tunnel_name(name) {
+        return Err("invalid ipsec tunnel name");
+    }
+    if field.eq_ignore_ascii_case("spi") {
+        let v = parse_u32_or_hex(value).ok_or("invalid ipsec spi")?;
+        if v == 0 {
+            return Err("invalid ipsec spi");
+        }
+        stanza.spi_in = v;
+        stanza.spi_out = v;
+    } else if field.eq_ignore_ascii_case("spi-in") {
+        let v = parse_u32_or_hex(value).ok_or("invalid ipsec spi")?;
+        if v == 0 {
+            return Err("invalid ipsec spi");
+        }
+        stanza.spi_in = v;
+    } else if field.eq_ignore_ascii_case("spi-out") {
+        let v = parse_u32_or_hex(value).ok_or("invalid ipsec spi")?;
+        if v == 0 {
+            return Err("invalid ipsec spi");
+        }
+        stanza.spi_out = v;
+    } else if field.eq_ignore_ascii_case("key") {
+        let key = parse_hex_bytes::<32>(value).ok_or("invalid ipsec key")?;
+        stanza.key = key;
+        stanza.key_set = true;
+    } else if field.eq_ignore_ascii_case("salt") {
+        let salt = parse_hex_bytes::<4>(value).ok_or("invalid ipsec salt")?;
+        stanza.salt = salt;
+    } else {
+        return Err("unsupported security configuration");
+    }
+    stanza.valid = true;
+    cfg.ipsec = stanza;
+    Ok(())
 }
 
 fn apply_set_tunnel(
@@ -2186,9 +2606,26 @@ fn apply_delete(cfg: &mut JunosConfig, tokens: &[&str]) -> Result<(), &'static s
             cfg.set_host_name(DEFAULT_HOST_NAME);
             return Ok(());
         }
+        if tokens.len() >= 2 && tokens[1].eq_ignore_ascii_case("login") {
+            if tokens.len() == 2
+                || (tokens.len() == 4 && tokens[2].eq_ignore_ascii_case("user"))
+            {
+                cfg.clear_login_credentials();
+                return Ok(());
+            }
+        }
         return Err("unsupported system delete");
     }
     if tokens[0].eq_ignore_ascii_case("security") {
+        if tokens.len() >= 2 && tokens[1].eq_ignore_ascii_case("ipsec") {
+            if tokens.len() == 2
+                || (tokens.len() == 4 && tokens[2].eq_ignore_ascii_case("tunnel"))
+            {
+                cfg.ipsec = IpsecStanza::EMPTY;
+                return Ok(());
+            }
+            return Err("unsupported security delete");
+        }
         if tokens.len() >= 2
             && tokens[1].eq_ignore_ascii_case("flow")
             && tokens.iter().any(|t| t.eq_ignore_ascii_case("tcp-mss"))
@@ -2513,8 +2950,36 @@ fn write_config_path_help(verb: &str, path: &[&str], out: &mut ShellOutput) {
         let _ = writeln!(out, "No further completions for '{}' at this path.", verb);
         return;
     }
-    if path_eq(path, 0, "system") && path.len() == 1 {
-        write_help_line(out, "host-name <name>", "Set router hostname");
+    if path_eq(path, 0, "system") {
+        if path.len() == 1 {
+            write_help_line(out, "host-name <name>", "Set router hostname");
+            write_help_line(out, "login", "System login credentials");
+            return;
+        }
+        if path_eq(path, 1, "login") && path.len() == 2 {
+            write_help_line(
+                out,
+                "user <username> password <password> | authentication plain-text-password <password>",
+                "Configure login username and password",
+            );
+            return;
+        }
+        if path_eq(path, 1, "login") && path_eq(path, 2, "user") {
+            if path.len() == 3 {
+                write_help_line(out, "<username>", "Login username");
+                return;
+            }
+            if path.len() == 4 {
+                write_help_line(out, "password <password>", "Set login password");
+                write_help_line(
+                    out,
+                    "authentication plain-text-password <password>",
+                    "Set login password",
+                );
+                return;
+            }
+        }
+        let _ = writeln!(out, "No further completions for '{}' at this path.", verb);
         return;
     }
     if path_eq(path, 0, "interfaces") {
@@ -2683,6 +3148,37 @@ fn write_config_path_help(verb: &str, path: &[&str], out: &mut ShellOutput) {
     if path_eq(path, 0, "security") {
         if path.len() == 1 {
             write_help_line(out, "flow", "Flow-based options");
+            write_help_line(out, "ipsec", "IPsec tunnel security association");
+            return;
+        }
+        if path_eq(path, 1, "ipsec") {
+            if path.len() == 2 {
+                write_help_line(
+                    out,
+                    "tunnel <name>",
+                    "IPsec tunnel interface name (e.g. etherip0)",
+                );
+                return;
+            }
+            if path_eq(path, 2, "tunnel") {
+                if path.len() == 3 {
+                    write_help_line(
+                        out,
+                        "<name>",
+                        "IPsec tunnel interface name (e.g. etherip0)",
+                    );
+                    return;
+                }
+                if path.len() == 4 {
+                    write_help_line(out, "spi <u32-or-hex>", "Set inbound and outbound SPI");
+                    write_help_line(out, "spi-in <u32-or-hex>", "Set inbound SPI");
+                    write_help_line(out, "spi-out <u32-or-hex>", "Set outbound SPI");
+                    write_help_line(out, "key <64-hex>", "Set 256-bit encryption key");
+                    write_help_line(out, "salt <8-hex>", "Set 32-bit salt");
+                    return;
+                }
+            }
+            let _ = writeln!(out, "No further completions for '{}' at this path.", verb);
             return;
         }
         if path_eq(path, 1, "flow") {
@@ -2751,6 +3247,7 @@ fn write_operational_context_help(path: &[&str], out: &mut ShellOutput) {
         write_help_line(out, "route", "Show routing tables");
         write_help_line(out, "tunnels", "Show tunnel configuration");
         write_help_line(out, "system", "Show system statistics");
+        write_help_line(out, "security ipsec", "Show IPsec security association");
         return;
     }
     if path.len() == 2 && path[0].eq_ignore_ascii_case("show") {
@@ -2775,6 +3272,10 @@ fn write_operational_context_help(path: &[&str], out: &mut ShellOutput) {
         }
         if path[1].eq_ignore_ascii_case("system") {
             write_help_line(out, "statistics", "Show worker statistics");
+            return;
+        }
+        if path[1].eq_ignore_ascii_case("security") {
+            write_help_line(out, "ipsec", "Show security ipsec status");
             return;
         }
     }
@@ -2832,6 +3333,7 @@ fn write_operational_help(out: &mut ShellOutput) {
          \x20 show ipv6 neighbors                Show NDP cache (show ndp)\n\
          \x20 show route                          Show routing tables\n\
          \x20 show tunnels                        Show tunnel configuration\n\
+         \x20 show security ipsec                 Show IPsec security association\n\
          \x20 show system statistics              Show worker statistics (stats)\n\
          \x20 ping <ipv4|ipv6> [count <n>|<n>]    Send ICMP echo requests\n\
          \x20 request system bench [packets]      Run packet benchmark\n\
@@ -2863,7 +3365,7 @@ mod tests {
     use crate::etherip::EtherIpTunnelConfig;
     use crate::pipeline::WorkerStats;
     use crate::routing::{ArpEntry, NdpEntry, RouteV4, RouteV6};
-    use crate::shell::{InterfaceInfo, SystemStatus};
+    use crate::shell::{InterfaceInfo, IpsecStatusInfo, SystemStatus};
     use crate::types::{MacAddr, RouterError};
 
     struct MockControl {
@@ -2884,6 +3386,7 @@ mod tests {
         ping_v6_calls: Vec<(Ipv6Addr, u16)>,
         bench_calls: Vec<usize>,
         fail_add: bool,
+        ipsec: Option<IpsecStatusInfo>,
     }
 
     impl MockControl {
@@ -2912,6 +3415,7 @@ mod tests {
                 ping_v6_calls: Vec::new(),
                 bench_calls: Vec::new(),
                 fail_add: false,
+                ipsec: None,
             }
         }
 
@@ -3000,6 +3504,10 @@ mod tests {
     impl RouterControl for MockControl {
         fn status(&self) -> SystemStatus {
             self.status
+        }
+
+        fn ipsec_status(&self) -> Option<IpsecStatusInfo> {
+            self.ipsec
         }
 
         fn interfaces(&self, out: &mut [InterfaceInfo]) -> usize {
@@ -4222,5 +4730,298 @@ mod tests {
         run(&mut shell, "set ?", &mut ctrl, &mut out);
         assert!(out.as_str().contains("bridge-domains"));
         assert!(out.as_str().contains("L2 bridge domain configuration"));
+    }
+
+    #[test]
+    fn ipsec_set_delete_validate_and_show() {
+        const KEY_HEX: &str =
+            "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+        assert_eq!(parse_u32_or_hex("0x10"), Some(16));
+        assert_eq!(parse_u32_or_hex("42"), Some(42));
+        assert_eq!(parse_u32_or_hex("0x"), None);
+        assert_eq!(parse_u32_or_hex("0x100000000"), None);
+        assert_eq!(parse_hex_bytes::<4>("01020304"), Some([1, 2, 3, 4]));
+        assert_eq!(parse_hex_bytes::<2>("0xAABB"), Some([0xaa, 0xbb]));
+        assert_eq!(parse_hex_bytes::<2>("AAB"), None);
+        let mut hex = String::new();
+        write_hex_bytes(&mut hex, &[0x00, 0xab, 0xff]).unwrap();
+        assert_eq!(hex, "00abff");
+
+        let mut cfg = JunosConfig::new();
+        assert!(cfg.set_host_name("edge"));
+        apply_set(
+            &mut cfg,
+            &["security", "ipsec", "tunnel", "etherip0", "spi-in", "0x11223344"],
+        )
+        .unwrap();
+        apply_set(
+            &mut cfg,
+            &["security", "ipsec", "tunnel", "etherip0", "spi-out", "0x22334455"],
+        )
+        .unwrap();
+        assert_eq!(cfg.validate(), Err("ipsec references unknown tunnel"));
+
+        apply_set(
+            &mut cfg,
+            &[
+                "interfaces",
+                "etherip0",
+                "tunnel",
+                "type",
+                "etherip-v6",
+                "local",
+                "2001:db8::1",
+                "remote",
+                "2001:db8::2",
+            ],
+        )
+        .unwrap();
+        assert_eq!(cfg.validate(), Err("ipsec requires a 256-bit key"));
+
+        apply_set(
+            &mut cfg,
+            &["security", "ipsec", "tunnel", "etherip0", "key", KEY_HEX],
+        )
+        .unwrap();
+        apply_set(
+            &mut cfg,
+            &[
+                "security",
+                "ipsec",
+                "tunnel",
+                "etherip0",
+                "salt",
+                "a1b2c3d4",
+            ],
+        )
+        .unwrap();
+        assert!(cfg.ipsec.key_set);
+        assert!(cfg.validate().is_ok());
+
+        assert!(
+            apply_set(
+                &mut cfg,
+                &["security", "ipsec", "tunnel", "etherip0", "spi", "0"],
+            )
+            .is_err()
+        );
+        apply_set(
+            &mut cfg,
+            &["security", "ipsec", "tunnel", "etherip0", "spi", "0x12345678"],
+        )
+        .unwrap();
+        assert_eq!(cfg.ipsec.spi_in, 0x1234_5678);
+        assert_eq!(cfg.ipsec.spi_out, 0x1234_5678);
+        assert_eq!(cfg.ipsec.salt, [0xa1, 0xb2, 0xc3, 0xd4]);
+
+        let mut hierarchical = String::new();
+        cfg.write_hierarchical(&mut hierarchical).unwrap();
+        assert!(hierarchical.contains("    ipsec {"));
+        assert!(hierarchical.contains("        tunnel etherip0 {"));
+        assert!(hierarchical.contains("            cipher chacha20-poly1305;"));
+        assert!(hierarchical.contains("            spi-in 0x12345678;"));
+        assert!(hierarchical.contains("            spi-out 0x12345678;"));
+        assert!(hierarchical.contains(&format!("            key {};", KEY_HEX)));
+        assert!(hierarchical.contains("            salt a1b2c3d4;"));
+
+        let mut set_text = String::new();
+        cfg.write_set(&mut set_text).unwrap();
+        assert!(set_text.contains("set security ipsec tunnel etherip0 spi-in 0x12345678"));
+        assert!(set_text.contains("set security ipsec tunnel etherip0 spi-out 0x12345678"));
+        assert!(set_text.contains(&format!(
+            "set security ipsec tunnel etherip0 key {}",
+            KEY_HEX
+        )));
+        assert!(set_text.contains("set security ipsec tunnel etherip0 salt a1b2c3d4"));
+
+        let mut base = cfg;
+        base.ipsec = IpsecStanza::EMPTY;
+        let mut diff = String::new();
+        base.write_diff(&cfg, &mut diff).unwrap();
+        assert!(diff.contains("+ set security ipsec tunnel etherip0 spi-in 0x12345678"));
+        assert!(diff.contains("+ set security ipsec tunnel etherip0 key "));
+        assert!(diff.contains("+ set security ipsec tunnel etherip0 salt a1b2c3d4"));
+
+        let mut changed = cfg;
+        changed.ipsec.salt = [0x01, 0x02, 0x03, 0x04];
+        let mut diff = String::new();
+        cfg.write_diff(&changed, &mut diff).unwrap();
+        assert!(diff.contains("- set security ipsec tunnel etherip0 salt a1b2c3d4"));
+        assert!(diff.contains("+ set security ipsec tunnel etherip0 salt 01020304"));
+        assert!(!diff.contains("spi-in"));
+        assert!(!diff.contains(" key "));
+
+        apply_delete(&mut cfg, &["security", "ipsec"]).unwrap();
+        assert_eq!(cfg.ipsec, IpsecStanza::EMPTY);
+        assert!(cfg.validate().is_ok());
+
+        apply_set(
+            &mut cfg,
+            &["security", "ipsec", "tunnel", "etherip0", "spi", "99"],
+        )
+        .unwrap();
+        apply_delete(&mut cfg, &["security", "ipsec", "tunnel", "etherip0"]).unwrap();
+        assert_eq!(cfg.ipsec, IpsecStanza::EMPTY);
+
+        let mut shell = JunosShell::new(true);
+        let mut ctrl = MockControl::new();
+        let mut out = ShellOutput::new();
+        run(&mut shell, "show security ipsec", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("No active IPsec security association."));
+
+        ctrl.ipsec = Some(IpsecStatusInfo {
+            spi_out: 0x2233_4455,
+            spi_in: 0x1122_3344,
+            local_ipv6: Ipv6Addr::from_segments([0x2001, 0xdb8, 0, 0, 0, 0, 0, 1]),
+            remote_ipv6: Ipv6Addr::from_segments([0x2001, 0xdb8, 0, 0, 0, 0, 0, 2]),
+            tx_packets: 100,
+            rx_packets: 200,
+            auth_failures: 3,
+            replay_drops: 4,
+        });
+        run(&mut shell, "show security ipsec", &mut ctrl, &mut out);
+        let text = out.as_str();
+        assert!(text.contains("chacha20-poly1305"));
+        assert!(text.contains("2001:db8::1 -> remote 2001:db8::2"));
+        assert!(text.contains("spi-in 0x11223344"));
+        assert!(text.contains("spi-out 0x22334455"));
+        assert!(text.contains("tx_packets 100"));
+        assert!(text.contains("rx_packets 200"));
+        assert!(text.contains("auth_failures 3"));
+        assert!(text.contains("replay_drops 4"));
+    }
+
+    #[test]
+    fn ipsec_context_help() {
+        let mut shell = JunosShell::new(true);
+        let mut ctrl = MockControl::new();
+        let mut out = ShellOutput::new();
+
+        run(&mut shell, "show ?", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("security ipsec"));
+        run(&mut shell, "show security ?", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("ipsec"));
+
+        run(&mut shell, "configure", &mut ctrl, &mut out);
+        run(&mut shell, "set security ?", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("flow"));
+        assert!(out.as_str().contains("ipsec"));
+        run(&mut shell, "set security ipsec ?", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("tunnel <name>"));
+        run(
+            &mut shell,
+            "set security ipsec tunnel etherip0 ?",
+            &mut ctrl,
+            &mut out,
+        );
+        let text = out.as_str();
+        for option in ["spi", "spi-in", "spi-out", "key", "salt"] {
+            assert!(text.contains(option), "missing ipsec completion {option}");
+        }
+        run(&mut shell, "delete security ?", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("ipsec"));
+    }
+
+    #[test]
+    fn system_login_password_set_delete_and_help() {
+        let mut cfg = JunosConfig::default();
+        assert_eq!(cfg.login_user(), "admin");
+        assert_eq!(cfg.login_password(), "l2rt");
+        assert!(cfg.login_configured == false);
+        assert_eq!(cfg.set_login_credentials("", "secret"), Err("invalid login username"));
+        assert_eq!(cfg.set_login_credentials("ops", ""), Err("invalid login password"));
+        assert_eq!(cfg.set_login_credentials("bad user", "secret"), Err("invalid login username"));
+        assert_eq!(cfg.set_login_credentials("ops", "bad pass"), Err("invalid login password"));
+        assert_eq!(
+            cfg.set_login_credentials(&"a".repeat(33), "secret"),
+            Err("invalid login username")
+        );
+
+        apply_set(
+            &mut cfg,
+            &["system", "login", "user", "ops", "password", "s3cret"],
+        )
+        .unwrap();
+        assert!(cfg.login_configured);
+        assert_eq!(cfg.login_user(), "ops");
+        assert_eq!(cfg.login_password(), "s3cret");
+
+        let mut hierarchical = String::new();
+        cfg.write_hierarchical(&mut hierarchical).unwrap();
+        assert!(hierarchical.contains(
+            "system {\n    host-name l2rt;\n    login {\n        user ops {\n            authentication {\n                plain-text-password s3cret;\n            }\n        }\n    }\n}"
+        ));
+
+        let mut set_text = String::new();
+        cfg.write_set(&mut set_text).unwrap();
+        assert!(set_text.contains(
+            "set system login user ops authentication plain-text-password s3cret"
+        ));
+
+        let mut changed = cfg;
+        apply_set(
+            &mut changed,
+            &[
+                "system",
+                "login",
+                "user",
+                "netops",
+                "authentication",
+                "plain-text-password",
+                "pw456",
+            ],
+        )
+        .unwrap();
+        assert_eq!(changed.login_user(), "netops");
+        assert_eq!(changed.login_password(), "pw456");
+
+        let mut diff = String::new();
+        cfg.write_diff(&changed, &mut diff).unwrap();
+        assert!(diff.contains(
+            "- set system login user ops authentication plain-text-password s3cret"
+        ));
+        assert!(diff.contains(
+            "+ set system login user netops authentication plain-text-password pw456"
+        ));
+
+        apply_delete(&mut cfg, &["system", "login", "user", "ops"]).unwrap();
+        assert!(!cfg.login_configured);
+        assert_eq!(cfg.login_user(), "admin");
+        assert_eq!(cfg.login_password(), "l2rt");
+
+        apply_set(
+            &mut cfg,
+            &["system", "login", "user", "ops", "password", "secret"],
+        )
+        .unwrap();
+        apply_delete(&mut cfg, &["system", "login"]).unwrap();
+        assert!(!cfg.login_configured);
+        let mut cleared = String::new();
+        changed.write_diff(&cfg, &mut cleared).unwrap();
+        assert!(cleared.contains(
+            "- set system login user netops authentication plain-text-password pw456"
+        ));
+        assert!(!cleared.contains("+ set system login"));
+
+        let mut shell = JunosShell::new(true);
+        let mut ctrl = MockControl::new();
+        let mut out = ShellOutput::new();
+        run(&mut shell, "configure", &mut ctrl, &mut out);
+        run(&mut shell, "set system ?", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("host-name"));
+        assert!(out.as_str().contains("login"));
+        run(&mut shell, "set system login ?", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("user <username> password <password>"));
+        assert!(out.as_str().contains("authentication plain-text-password"));
+        run(
+            &mut shell,
+            "set system login user netops ?",
+            &mut ctrl,
+            &mut out,
+        );
+        assert!(out.as_str().contains("password <password>"));
+        assert!(out.as_str().contains("authentication plain-text-password"));
+        run(&mut shell, "delete system ?", &mut ctrl, &mut out);
+        assert!(out.as_str().contains("login"));
     }
 }

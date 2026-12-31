@@ -365,8 +365,8 @@ impl RouterControl for NoopControl {
 mod tests {
     use super::*;
     use crate::junos::{
-        BridgeDomainStanza, InterfaceConfig, TunnelKind, TunnelStanza, MAX_JUNOS_INTERFACES,
-        MAX_JUNOS_STATIC_V4, MAX_JUNOS_STATIC_V6, MAX_JUNOS_TUNNELS,
+        BridgeDomainStanza, InterfaceConfig, IpsecStanza, TunnelKind, TunnelStanza,
+        MAX_JUNOS_INTERFACES, MAX_JUNOS_STATIC_V4, MAX_JUNOS_STATIC_V6, MAX_JUNOS_TUNNELS,
     };
 
     fn full_config() -> JunosConfig {
@@ -594,6 +594,46 @@ mod tests {
     }
 
     #[test]
+    fn save_and_load_preserves_ipsec_config() {
+        let mut config = JunosConfig::new();
+        assert!(config.set_host_name("edge-ipsec"));
+
+        let mut tunnel = TunnelStanza::EMPTY;
+        assert!(tunnel.set_name("etherip0"));
+        tunnel.kind = TunnelKind::EtherIpV6;
+        tunnel.local_v6 = Some(Ipv6Addr::from_segments([0x2001, 0xdb8, 0, 0, 0, 0, 0, 1]));
+        tunnel.remote_v6 = Some(Ipv6Addr::from_segments([0x2001, 0xdb8, 0, 0, 0, 0, 0, 2]));
+        tunnel.mtu = 1400;
+        tunnel.valid = true;
+        config.tunnels[0] = tunnel;
+
+        let mut ipsec = IpsecStanza::EMPTY;
+        assert!(ipsec.set_tunnel_name("etherip0"));
+        ipsec.valid = true;
+        ipsec.spi_in = 0x1122_3344;
+        ipsec.spi_out = 0x5566_7788;
+        ipsec.key = [
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+            0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b,
+            0x1c, 0x1d, 0x1e, 0x1f,
+        ];
+        ipsec.key_set = true;
+        ipsec.salt = [0xa1, 0xb2, 0xc3, 0xd4];
+        config.ipsec = ipsec;
+        assert!(config.validate().is_ok());
+
+        let mut storage = MemoryConfigStorage::new();
+        save_config(&mut storage, &config).expect("save");
+        let loaded = load_config(&storage).expect("load");
+        assert_eq!(loaded, config);
+        assert_eq!(loaded.ipsec.valid, true);
+        assert_eq!(loaded.ipsec.spi_in, 0x1122_3344);
+        assert_eq!(loaded.ipsec.spi_out, 0x5566_7788);
+        assert_eq!(loaded.ipsec.key, config.ipsec.key);
+        assert_eq!(loaded.ipsec.salt, [0xa1, 0xb2, 0xc3, 0xd4]);
+    }
+
+    #[test]
     fn bridge_domain_roundtrip() {
         let mut config = JunosConfig::new();
         assert!(config.set_host_name("edge-bridge"));
@@ -615,5 +655,23 @@ mod tests {
         assert_eq!(decoded_bd.member(0), Some("eth0"));
         assert_eq!(decoded_bd.member(1), Some("eth1"));
         assert_eq!(decoded_bd.member(2), Some("etherip0"));
+    }
+
+    #[test]
+    fn save_and_load_preserves_login_password() {
+        let mut config = JunosConfig::new();
+        assert!(config.set_host_name("edge-login"));
+        config
+            .set_login_credentials("netops", "s3cr3t-pass")
+            .expect("valid login credentials");
+        assert!(config.validate().is_ok());
+
+        let mut storage = MemoryConfigStorage::new();
+        save_config(&mut storage, &config).expect("save");
+        let loaded = load_config(&storage).expect("load");
+        assert_eq!(loaded, config);
+        assert!(loaded.login_configured);
+        assert_eq!(loaded.login_user(), "netops");
+        assert_eq!(loaded.login_password(), "s3cr3t-pass");
     }
 }

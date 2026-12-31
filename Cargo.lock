@@ -307,7 +307,10 @@ dependencies = [
 name = "l2rt-core"
 version = "0.1.0"
 dependencies = [
+ "chacha20",
+ "poly1305",
  "smoltcp",
+ "subtle",
  "sunset",
 ]
 

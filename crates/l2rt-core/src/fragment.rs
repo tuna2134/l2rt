@@ -17,7 +17,7 @@ pub const MIN_IPV6_MTU: usize = 1280;
 pub const MAX_FRAGMENTS_PER_PACKET: usize = 16;
 
 /// Maximum number of concurrent reassembly sessions.
-pub const MAX_REASSEMBLY_SESSIONS: usize = 16;
+pub const MAX_REASSEMBLY_SESSIONS: usize = 64;
 
 /// Maximum reassembled IPv6 payload size.
 pub const MAX_REASSEMBLY_PAYLOAD: usize = MAX_PACKET_SIZE - IPV6_HEADER_LEN;

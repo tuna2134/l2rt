@@ -556,9 +556,25 @@ pub struct InterfaceInfo {
     pub underlay_ipv6: Option<Ipv6Addr>,
 }
 
+/// Snapshot of the active IPsec security association.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IpsecStatusInfo {
+    pub spi_out: u32,
+    pub spi_in: u32,
+    pub local_ipv6: Ipv6Addr,
+    pub remote_ipv6: Ipv6Addr,
+    pub tx_packets: u64,
+    pub rx_packets: u64,
+    pub auth_failures: u64,
+    pub replay_drops: u64,
+}
+
 /// Control interface implemented by serial, SSH, and test backends.
 pub trait RouterControl {
     fn status(&self) -> SystemStatus;
+    fn ipsec_status(&self) -> Option<IpsecStatusInfo> {
+        None
+    }
     fn interfaces(&self, out: &mut [InterfaceInfo]) -> usize;
     fn fdb_snapshot(&self, out: &mut [FdbEntry]) -> usize;
     fn arp_snapshot(&self, out: &mut [ArpEntry]) -> usize;
