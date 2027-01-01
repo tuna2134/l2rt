@@ -60,6 +60,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "chacha20"
+version = "0.10.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.3.2",
+]
+
+[[package]]
 name = "cipher"
 version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -307,7 +317,7 @@ dependencies = [
 name = "l2rt-core"
 version = "0.1.0"
 dependencies = [
- "chacha20",
+ "chacha20 0.10.2",
  "poly1305",
  "sha2",
  "smoltcp",
@@ -319,7 +329,7 @@ dependencies = [
 name = "l2rt-kernel"
 version = "0.1.0"
 dependencies = [
- "chacha20",
+ "chacha20 0.10.2",
  "getrandom",
  "l2rt-core",
  "poly1305",
@@ -474,7 +484,7 @@ checksum = "3b52312b804ac95f10d3963f6ef5889117ad678bd6ce977be4aa4cf491bad78f"
 dependencies = [
  "aes",
  "ascii",
- "chacha20",
+ "chacha20 0.9.1",
  "cipher 0.5.3",
  "ctr",
  "digest",
